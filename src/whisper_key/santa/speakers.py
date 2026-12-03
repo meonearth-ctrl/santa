@@ -35,6 +35,7 @@ SEGMENTATION_URL = ('https://github.com/k2-fsa/sherpa-onnx/releases/download/'
                     'speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2')
 SEGMENTATION_ARCHIVE_BYTES = 6_958_444
 SEGMENTATION_ARCHIVE_SHA256 = '24615ee884c897d9d2ba09bb4d30da6bb1b15e685065962db5b02e76e4996488'
+SEGMENTATION_ACCEPTED = {(SEGMENTATION_ARCHIVE_BYTES, SEGMENTATION_ARCHIVE_SHA256)}
 SEGMENTATION_MEMBER = 'sherpa-onnx-pyannote-segmentation-3-0/model.onnx'
 SEGMENTATION_LICENSE_MEMBER = 'sherpa-onnx-pyannote-segmentation-3-0/LICENSE'
 SEGMENTATION_FILE = 'pyannote-segmentation-3-0.onnx'
@@ -53,6 +54,15 @@ EMBEDDING_URL = ('https://github.com/k2-fsa/sherpa-onnx/releases/download/'
                  'speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx')
 EMBEDDING_BYTES = 28_281_164
 EMBEDDING_SHA256 = 'aa3cfc16963a10586a9393f5035d6d6b57e98d358b347f80c2a30bf4f00ceba2'
+# Every upload of this file we have checked: (size in bytes, SHA-256). The
+# project re-uploaded it on 19 Nov 2026, one byte longer: only the ONNX header's
+# producer_version changed ('2.4.1' -> '2.14.1'). All 617 weight tensors and the
+# 3,102-node graph are identical, so voiceprints made with either still match.
+# A download must match one of these exactly; anything else is rejected.
+EMBEDDING_ACCEPTED = {
+    (EMBEDDING_BYTES, EMBEDDING_SHA256),                                                   # Sep 2026
+    (28_281_165, '53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b'),     # 19 Nov 2026
+}
 EMBEDDING_FILE = '3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx'
 EMBEDDING_MODEL_ID = 'campplus_zh_en_advanced_16k'   # stored with every voiceprint
 
@@ -122,8 +132,10 @@ def _ssl_context():
     return ssl.create_default_context(cafile=cafile) if cafile else ssl.create_default_context()
 
 
-def _download(url: str, dest: str, expected_bytes: int, expected_sha256: str, on_bytes=None) -> None:
-    """Download url to dest atomically (temp file, verify size + SHA-256, rename)."""
+def _download(url: str, dest: str, accepted: set, on_bytes=None) -> None:
+    """Download url to dest atomically (temp file, rename). The result must match
+    one of the `accepted` (size, SHA-256) pairs: an upstream re-upload we have not
+    checked yet is refused rather than trusted."""
     tmp = dest + '.part'
     digest = hashlib.sha256()
     done = 0
@@ -140,9 +152,10 @@ def _download(url: str, dest: str, expected_bytes: int, expected_sha256: str, on
                 done += len(block)
                 if on_bytes:
                     on_bytes(len(block))
-        if done <= 0 or (expected_bytes and done != expected_bytes):
-            raise SpeakerModelError(f'{os.path.basename(dest)}: got {done} bytes, expected {expected_bytes}')
-        if expected_sha256 and digest.hexdigest() != expected_sha256:
+        if done <= 0 or done not in {size for size, _ in accepted}:
+            sizes = ' or '.join(str(size) for size, _ in sorted(accepted))
+            raise SpeakerModelError(f'{os.path.basename(dest)}: got {done} bytes, expected {sizes}')
+        if (done, digest.hexdigest()) not in accepted:
             raise SpeakerModelError(f'{os.path.basename(dest)}: checksum mismatch')
         os.replace(tmp, dest)
     finally:
@@ -232,15 +245,14 @@ class SpeakerEngine:
             archive = os.path.join(self.model_dir, 'segmentation.tar.bz2')
             try:
                 if not os.path.isfile(self.segmentation_path):
-                    _download(SEGMENTATION_URL, archive, SEGMENTATION_ARCHIVE_BYTES,
-                              SEGMENTATION_ARCHIVE_SHA256, on_bytes)
+                    _download(SEGMENTATION_URL, archive, SEGMENTATION_ACCEPTED, on_bytes)
                     _extract_member(archive, SEGMENTATION_LICENSE_MEMBER,
                                     os.path.join(self.model_dir, SEGMENTATION_LICENSE_FILE))
                     _extract_member(archive, SEGMENTATION_MEMBER, self.segmentation_path)
                 else:
                     received[0] += SEGMENTATION_ARCHIVE_BYTES
                 if not os.path.isfile(self.embedding_path):
-                    _download(EMBEDDING_URL, self.embedding_path, EMBEDDING_BYTES, EMBEDDING_SHA256, on_bytes)
+                    _download(EMBEDDING_URL, self.embedding_path, EMBEDDING_ACCEPTED, on_bytes)
             except Exception as exc:
                 self._status = {'state': 'error',
                                 'message': f'Speaker model download failed ({type(exc).__name__}: {exc}).'}

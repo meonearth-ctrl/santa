@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -275,6 +276,54 @@ class RealModelTests(unittest.TestCase):
             self.engine.diarize(np.zeros(16000 * 5, np.float32), cancel_event=cancel, on_progress=on_progress)
         self.assertEqual(progress[0], 0.0)
 
+
+class SpeakerModelDownloadTests(unittest.TestCase):
+    """The speaker model is checked by size + SHA-256 against every upload we
+    have verified. The Nov 2026 re-upload (one byte longer) broke new installs."""
+
+    def _fetch(self, body: bytes, accepted: set):
+        import hashlib, io
+        from whisper_key.santa import speakers
+
+        class Response(io.BytesIO):
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.close()
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch('urllib.request.urlopen', return_value=Response(body)):
+            dest = os.path.join(tmp, 'model.onnx')
+            try:
+                speakers._download('https://example.invalid/m.onnx', dest, accepted)
+                return Path(dest).read_bytes()
+            finally:
+                self.assertFalse(os.path.exists(dest + '.part'))   # never leaves half a file
+
+    def _pair(self, body: bytes):
+        import hashlib
+        return (len(body), hashlib.sha256(body).hexdigest())
+
+    def test_both_known_uploads_are_accepted(self):
+        old, new = b'x' * 10, b'x' * 11
+        accepted = {self._pair(old), self._pair(new)}
+        self.assertEqual(self._fetch(old, accepted), old)
+        self.assertEqual(self._fetch(new, accepted), new)
+
+    def test_unknown_size_or_content_is_refused(self):
+        from whisper_key.santa.speakers import SpeakerModelError
+        accepted = {self._pair(b'x' * 10)}
+        with self.assertRaisesRegex(SpeakerModelError, 'got 12 bytes, expected 10'):
+            self._fetch(b'x' * 12, accepted)
+        with self.assertRaisesRegex(SpeakerModelError, 'checksum'):
+            self._fetch(b'y' * 10, accepted)                     # right size, wrong bytes
+
+    def test_real_embedding_uploads_are_listed(self):
+        from whisper_key.santa import speakers
+        sizes = {size for size, _ in speakers.EMBEDDING_ACCEPTED}
+        self.assertEqual(sizes, {28_281_164, 28_281_165})
+        self.assertIn((speakers.EMBEDDING_BYTES, speakers.EMBEDDING_SHA256), speakers.EMBEDDING_ACCEPTED)
 
 if __name__ == '__main__':
     unittest.main()
