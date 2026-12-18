@@ -201,5 +201,211 @@ class BackgroundRestoreTests(unittest.TestCase):
         self.assertEqual(self.clip['value'], 'users own text')
 
 
+
+# ── Live dictation: where pieces are cut ─────────────────────────────────────
+def speech_with_pause(total_s, pause_at_s, pause_len=0.6, rate=RATE):
+    """A steady 'voice' with one silent gap, plus faint room noise."""
+    audio = tone(total_s, amplitude=0.2) + np.random.default_rng(3).normal(0, 0.001, int(rate * total_s))
+    start = int(pause_at_s * rate)
+    audio[start:start + int(pause_len * rate)] = np.random.default_rng(4).normal(0, 0.001, int(pause_len * rate))
+    return audio.astype(np.float32)
+
+
+class FindCutTests(unittest.TestCase):
+    def test_cuts_inside_the_pause(self):
+        from whisper_key.santa.live import find_cut
+        cut = find_cut(speech_with_pause(22, pause_at_s=15), RATE)
+        self.assertIsNotNone(cut)
+        self.assertTrue(15 * RATE <= cut <= 15.6 * RATE, cut / RATE)
+
+    def test_no_pause_means_no_cut_until_forced(self):
+        from whisper_key.santa.live import find_cut, PIECE_MAX_S
+        nonstop = tone(22, amplitude=0.2)
+        self.assertIsNone(find_cut(nonstop, RATE))
+        forced = find_cut(tone(30, amplitude=0.2), RATE, force=True)
+        self.assertIsNotNone(forced)
+        self.assertLessEqual(forced, PIECE_MAX_S * RATE)
+
+    def test_never_cuts_too_early_or_at_the_very_end(self):
+        from whisper_key.santa.live import find_cut, SEARCH_FROM_S, TAIL_GUARD_S
+        self.assertIsNone(find_cut(speech_with_pause(22, pause_at_s=3), RATE))     # too early
+        end_pause = speech_with_pause(22, pause_at_s=21.5, pause_len=0.5)
+        cut = find_cut(end_pause, RATE)
+        self.assertTrue(cut is None or cut <= (22 - TAIL_GUARD_S) * RATE)
+        self.assertIsNone(find_cut(tone(SEARCH_FROM_S, amplitude=0.2), RATE, force=True))
+
+    def test_works_at_48_khz(self):
+        from whisper_key.santa.live import find_cut
+        cut = find_cut(np.repeat(speech_with_pause(22, pause_at_s=12), 3), 48000)
+        self.assertTrue(12 * 48000 <= cut <= 12.6 * 48000)
+
+
+class FakeRecorder:
+    """Just the parts of Whisper Local's AudioRecorder that LiveDictation uses."""
+    def __init__(self, rate=RATE):
+        import collections
+        self._buffer = collections.deque()
+        self._buffer_lock = threading.Lock()
+        self.is_recording = True
+        self.rate = rate
+
+    def _get_recording_sample_rate(self):
+        return self.rate
+
+    def feed(self, audio, chunk=1600):
+        for i in range(0, len(audio), chunk):
+            self._buffer.append(audio[i:i + chunk].reshape(-1, 1))
+
+    def _build_audio_array(self, chunks):
+        return np.concatenate(chunks, axis=0).reshape(-1) if chunks else None
+
+
+class LiveDictationTests(unittest.TestCase):
+    def test_sends_a_piece_and_the_tail_is_the_rest(self):
+        from whisper_key.santa.live import LiveDictation
+        rec, sent = FakeRecorder(), []
+        audio = speech_with_pause(24, pause_at_s=14)
+        rec.feed(audio)
+        live = LiveDictation(rec, lambda sid, i, s: sent.append((sid, i, s)))
+        live._maybe_send_piece()
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(sent[0][1], 0)
+        piece = sent[0][2]
+        tail = live.tail(list(rec._buffer)).reshape(-1)
+        self.assertEqual(len(piece) + len(tail), len(audio))       # nothing lost, nothing doubled
+        np.testing.assert_array_equal(np.concatenate([piece, tail]), audio)
+        live._maybe_send_piece()                                   # 10 s left: too short
+        self.assertEqual(len(sent), 1)
+
+    def test_failed_send_keeps_the_audio_for_the_end(self):
+        from whisper_key.santa.live import LiveDictation
+        rec = FakeRecorder()
+        rec.feed(speech_with_pause(24, pause_at_s=14))
+
+        def refuse(*_):
+            raise ConnectionError('server gone')
+        live = LiveDictation(rec, refuse)
+        with self.assertRaises(ConnectionError):
+            live._maybe_send_piece()
+        self.assertFalse(live.has_pieces)
+        self.assertEqual(len(live.tail(list(rec._buffer))), 24 * RATE)
+
+
+# ── Live dictation on the server: pieces + tail -> one result ────────────────
+class SequenceTranscriber(FakeTranscriber):
+    """Returns 'piece 1', 'piece 2', … and can fail the n-th call once."""
+    def __init__(self, fail_call=None, **kw):
+        super().__init__(**kw)
+        self.fail_call = fail_call
+
+    def __call__(self, model, samples, params, **kw):
+        n = len(self.calls) + 1
+        if self.fail_call == n:
+            self.fail_call = None
+            self.calls.append(params)
+            raise RuntimeError('boom')
+        self.text = f'piece {n}'
+        out = super().__call__(model, samples, params, **kw)
+        out['segments'][0]['end'] = len(samples) / RATE
+        return out
+
+
+class LiveServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def service(self, fake):
+        svc = make_service(self.tmp.name, fake)
+        svc.settings.update({'polish': 'clean'})
+        return svc
+
+    def test_pieces_and_tail_join_in_order_on_one_timeline(self):
+        fake = SequenceTranscriber(detected='en')
+        svc = self.service(fake)
+        sid = 'a1b2c3d4e5f6'
+        svc.add_live_piece(sid, 0, tone(20), 'auto')
+        svc.add_live_piece(sid, 1, tone(15), 'auto')
+        job = svc.submit_samples(tone(3), 'hi', session_id=sid)   # language of the session wins
+        self.assertTrue(svc.wait(job, 10))
+        self.assertEqual(job.state, 'done', job.error)
+        result = job.result
+        self.assertEqual(result['raw_text'].lower().split(), ['piece', '1', 'piece', '2', 'piece', '3'])
+        self.assertEqual(job.language_mode, 'auto')
+        self.assertAlmostEqual(result['audio_seconds'], 38.0, places=1)
+        self.assertEqual([s['start'] for s in result['segments']], [0.0, 20.0, 35.0])
+        self.assertIn('2 pieces done while you spoke', result['engine'])
+        self.assertEqual(result['timings']['live_pieces'], 2)
+        # auto-detect: the first piece's language is used for the rest
+        self.assertIsNone(fake.calls[0].language)
+        self.assertEqual(fake.calls[1].language, 'en')
+        self.assertEqual(fake.calls[2].language, 'en')
+
+    def test_empty_or_silent_tail_is_fine(self):
+        svc = self.service(SequenceTranscriber())
+        svc.add_live_piece('feedface01', 0, tone(20), 'en')
+        job = svc.submit_samples(np.zeros(0, dtype=np.float32), 'en', session_id='feedface01')
+        self.assertTrue(svc.wait(job, 10))
+        self.assertEqual(job.state, 'done', job.error)
+        self.assertEqual(job.result['raw_text'].lower(), 'piece 1')
+
+    def test_failed_piece_is_redone_once(self):
+        fake = SequenceTranscriber(fail_call=1)
+        svc = self.service(fake)
+        svc.add_live_piece('0123456789ab', 0, tone(20), 'en')
+        job = svc.submit_samples(tone(2), 'en', session_id='0123456789ab')
+        self.assertTrue(svc.wait(job, 10))
+        self.assertEqual(job.state, 'done', job.error)
+        self.assertEqual(len(job.result['segments']), 2)
+
+    def test_bad_ids_out_of_order_pieces_and_cancel(self):
+        from whisper_key.santa.service import LiveSessionError
+        svc = self.service(SequenceTranscriber())
+        with self.assertRaises(LiveSessionError):
+            svc.add_live_piece('../../etc', 0, tone(1), 'en')
+        with self.assertRaises(LiveSessionError):
+            svc.add_live_piece('abcdef0123', 1, tone(1), 'en')        # no piece 0 first
+        self.assertEqual(svc.add_live_piece('abcdef0123', 0, tone(1), 'en'), 1)
+        self.assertEqual(svc.add_live_piece('abcdef0123', 0, tone(1), 'en'), 1)   # resend ignored
+        with self.assertRaises(LiveSessionError):
+            svc.add_live_piece('abcdef0123', 3, tone(1), 'en')        # gap
+        self.assertTrue(svc.cancel_live('abcdef0123'))
+        with self.assertRaises(LiveSessionError):
+            svc.submit_samples(tone(1), 'en', session_id='abcdef0123')
+
+    def test_session_limit(self):
+        from whisper_key.santa.service import QueueFull, MAX_LIVE_SESSIONS
+        svc = self.service(SequenceTranscriber(delay=0.5))
+        for n in range(MAX_LIVE_SESSIONS):
+            svc.add_live_piece(f'5e5510{n:04d}0', 0, tone(1), 'en')
+        with self.assertRaises(QueueFull):
+            svc.add_live_piece('5e5510ffff0', 0, tone(1), 'en')
+
+
+class LiveEndpointTests(DictateEndpointTests):
+    def test_piece_then_tail_over_http(self):
+        status, body = self.post('/api/dictate/piece?session=c0ffee0001&index=0',
+                                 audio_input.samples_to_pcm16(tone(20)))
+        self.assertEqual((status, body['pieces']), (202, 1))
+        status, job = self.post('/api/dictate?session=c0ffee0001', b'')
+        self.assertEqual(status, 200)
+        self.assertEqual(job['state'], 'done')
+        self.assertEqual(job['result']['text'].count('meeting'), 1)
+
+    def test_unknown_session_is_409(self):
+        status, body = self.post('/api/dictate?session=deadbeef99', audio_input.samples_to_pcm16(tone(1)))
+        self.assertEqual((status, body['error']['code']), (409, 'bad_session'))
+
+    def test_bridge_finishes_a_live_tail(self):
+        from whisper_key.santa import desktop_bridge
+        old = desktop_bridge.BASE_URL
+        desktop_bridge.BASE_URL = self.base
+        self.addCleanup(setattr, desktop_bridge, 'BASE_URL', old)
+        desktop_bridge.send_live_piece('beefcafe01', 0, tone(20))
+        engine = desktop_bridge.SantaHttpEngine()
+        tail = desktop_bridge.as_live_tail(np.zeros(0, dtype=np.float32), 'beefcafe01')
+        self.assertEqual(engine.transcribe_audio(tail), 'आज की meeting ठीक रही')
+
+
 if __name__ == '__main__':
     unittest.main()

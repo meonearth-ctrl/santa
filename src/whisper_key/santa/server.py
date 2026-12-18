@@ -32,7 +32,7 @@ from .audio_input import (AudioInputError, check_upload, new_temp_path, remove_t
                           pcm16_to_samples)
 from .languages import language_modes_for_ui, hinglish_strategies_for_ui, UnknownLanguageMode
 from .models import catalog_for_ui, total_ram_gb, CATALOG
-from .service import TranscriptionService, QueueFull
+from .service import TranscriptionService, QueueFull, LiveSessionError
 from .settings import upload_limit_bytes
 from .translate import OUTPUT_LANGUAGES
 
@@ -252,6 +252,13 @@ class SantaHandler(BaseHTTPRequestHandler):
             return self._transcribe(parse_qs(url.query), device)
         if path == '/api/dictate':
             return self._dictate(parse_qs(url.query))
+        if path == '/api/dictate/piece':
+            return self._dictate_piece(parse_qs(url.query))
+        if path == '/api/dictate/cancel':
+            if self._mac_only():
+                return
+            session = (parse_qs(url.query).get('session') or [''])[0]
+            return self._json(200, {'cancelled': svc.cancel_live(session)})
         if path == '/api/transcribe-source':
             return self._transcribe_source()
         if path.startswith('/api/jobs/') and path.endswith('/cancel'):
@@ -386,34 +393,76 @@ class SantaHandler(BaseHTTPRequestHandler):
             return self._answer_when_done(job, wait, (query.get('format') or ['json'])[0])
         return self._json(202, job.public())
 
-    def _dictate(self, query: dict):
-        """Hotkey dictation in one request: the body is raw 16 kHz mono 16-bit
-        PCM, transcribed straight from memory, and the answer is sent when the
-        job finishes (202 + job if it takes longer than the wait). Mac only."""
-        if self._mac_only():
-            return
-        svc = self.server.service
-        limit = upload_limit_bytes(svc.settings.get())
+    def _read_pcm(self, allow_empty: bool = False):
+        """Body of raw 16 kHz mono 16-bit PCM -> float32 samples, or None after
+        sending the error."""
+        limit = upload_limit_bytes(self.server.service.settings.get())
         try:
             length = int(self.headers.get('Content-Length', '0'))
         except ValueError:
             length = -1
-        if length <= 0:
-            return self._error(400, 'empty_audio', 'No audio received.')
+        if length < 0 or (length == 0 and not allow_empty):
+            self._error(400, 'empty_audio', 'No audio received.')
+            return None
         if length > limit:
-            return self._error(413, 'audio_too_large',
-                               f'Recording is {length / 1e6:.0f} MB; the limit is {limit / 1e6:.0f} MB.')
-        language = (query.get('language') or [svc.settings.get()['language']])[0]
-        body = self._read_exact(length)
+            self._error(413, 'audio_too_large',
+                        f'Recording is {length / 1e6:.0f} MB; the limit is {limit / 1e6:.0f} MB.')
+            return None
+        body = self._read_exact(length) if length else b''
         if body is None:
-            return self._error(400, 'upload_interrupted', 'The recording was cut off. Please try again.')
+            self._error(400, 'upload_interrupted', 'The recording was cut off. Please try again.')
+            return None
         try:
-            samples = pcm16_to_samples(body)
-            job = svc.submit_samples(samples, language)
+            return pcm16_to_samples(body)
+        except AudioInputError as exc:
+            self._error(400, exc.code, exc.message)
+            return None
+
+    def _dictate_piece(self, query: dict):
+        """A finished piece of a dictation still being recorded; recognized in
+        the background while the user keeps talking. Mac only."""
+        if self._mac_only():
+            return
+        svc = self.server.service
+        samples = self._read_pcm()
+        if samples is None:
+            return
+        session = (query.get('session') or [''])[0]
+        language = (query.get('language') or [svc.settings.get()['language']])[0]
+        try:
+            index = int((query.get('index') or ['-1'])[0])
+            pieces = svc.add_live_piece(session, index, samples, language)
+        except ValueError:
+            return self._error(400, 'bad_session', 'Invalid piece number.')
+        except LiveSessionError as exc:
+            return self._error(409, exc.code, exc.message)
+        except UnknownLanguageMode as exc:
+            return self._error(400, 'bad_language', str(exc))
+        except QueueFull as exc:
+            return self._error(429, exc.code, exc.message)
+        return self._json(202, {'session': session, 'pieces': pieces})
+
+    def _dictate(self, query: dict):
+        """Hotkey dictation in one request: the body is raw 16 kHz mono 16-bit
+        PCM, transcribed straight from memory, and the answer is sent when the
+        job finishes (202 + job if it takes longer than the wait). With
+        ?session= the body is the tail after the live pieces. Mac only."""
+        if self._mac_only():
+            return
+        svc = self.server.service
+        session = (query.get('session') or [None])[0]
+        samples = self._read_pcm(allow_empty=session is not None)
+        if samples is None:
+            return
+        language = (query.get('language') or [svc.settings.get()['language']])[0]
+        try:
+            job = svc.submit_samples(samples, language, session_id=session)
         except AudioInputError as exc:
             return self._error(400, exc.code, exc.message)
         except UnknownLanguageMode as exc:
             return self._error(400, 'bad_language', str(exc))
+        except LiveSessionError as exc:
+            return self._error(409, exc.code, exc.message)
         except QueueFull as exc:
             return self._error(429, exc.code, exc.message)
         try:

@@ -12,6 +12,9 @@
 # floating assistant all call the same code.
 # Hotkey dictation uses submit_samples(): 16 kHz samples already in memory, no
 # temp file or decoder, and the caller blocks on wait() instead of polling.
+# Long dictations are transcribed while the user is still talking: the recorder
+# sends finished pieces (cut at pauses) to a live session, and on key release
+# only the tail is left to recognize before the pieces are joined.
 
 import logging
 import queue
@@ -40,6 +43,9 @@ MAX_BATCH_JOBS = 50           # batch lane
 BATCH_BYTES = 25_000_000      # uploads bigger than this go to the batch lane
 FILE_SOURCES = ('upload', 'watch', 'path', 'link')   # exported when export is on; may be diarized
 JOB_TTL_SECONDS = 15 * 60     # finished jobs are forgotten after this
+MAX_LIVE_SESSIONS = 4         # dictations being transcribed while they are recorded
+LIVE_TTL_SECONDS = 60 * 60    # abandoned live sessions (app crashed mid-recording)
+_SESSION_ID = re.compile(r'^[0-9a-f]{8,32}$')
 
 
 class QueueFull(Exception):
@@ -68,6 +74,7 @@ class Job:
     cancel_event: threading.Event = field(default_factory=threading.Event)
     done_event: threading.Event = field(default_factory=threading.Event)   # set by _finish
     samples: Optional[np.ndarray] = None   # dictation: 16 kHz float32, dropped once decoded
+    session_id: Optional[str] = None       # live dictation whose pieces come before these samples
     voiceprints: dict = field(default_factory=dict)   # 'Speaker N' -> (vector, seconds); never sent out
 
     def public(self) -> dict:
@@ -75,6 +82,36 @@ class Job:
                 'language_mode': self.language_mode, 'source': self.source,
                 'source_name': self.source_name, 'lane': self.lane,
                 'result': self.result, 'error': self.error, 'created': self.created}
+
+
+class LiveSessionError(Exception):
+    code = 'bad_session'
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.message = message
+
+
+@dataclass
+class LivePart:
+    samples: np.ndarray              # kept until the session ends, to redo a failed piece
+    raw: Optional[dict] = None       # recognition result; None while pending or failed
+    error: Optional[str] = None
+
+
+@dataclass
+class LiveSession:
+    """One dictation recognized piece by piece while it is being recorded.
+    Pieces run in order on the session's own thread; the language (and, for
+    auto-detect, the language found in the first piece) is fixed for all."""
+    id: str
+    language_mode: str
+    job: Job                         # carries cancel_event/state for the shared helpers
+    params: object = None
+    parts: list = field(default_factory=list)
+    pending: queue.Queue = field(default_factory=queue.Queue)
+    thread: Optional[threading.Thread] = None
+    created: float = field(default_factory=time.time)
 
 
 class TranscriptionService:
@@ -95,6 +132,7 @@ class TranscriptionService:
         self._jobs = {}
         self._jobs_lock = threading.Lock()
         self._queues = {'interactive': queue.Queue(), 'batch': queue.Queue()}
+        self._live = {}                 # session id -> LiveSession (guarded by _jobs_lock)
         for lane, q in self._queues.items():
             threading.Thread(target=self._work, args=(q,), daemon=True, name=f'santa-{lane}').start()
 
@@ -160,12 +198,20 @@ class TranscriptionService:
         self._queues[lane].put(job.id)
         return job
 
-    def submit_samples(self, samples, language_mode: str, source: str = 'recording') -> Job:
+    def submit_samples(self, samples, language_mode: str, source: str = 'recording',
+                       session_id: str = None) -> Job:
         """Hotkey dictation: 16 kHz mono samples already in memory. Skips the
-        temp file and the decoder; always the interactive lane."""
+        temp file and the decoder; always the interactive lane. With session_id
+        these samples are the tail of a live dictation (they may be empty)."""
+        if session_id is not None:
+            with self._jobs_lock:
+                session = self._live.get(session_id)
+            if session is None:
+                raise LiveSessionError('That dictation is no longer available; please dictate again.')
+            language_mode = session.language_mode          # the language it started with
         self._check_language(language_mode)
         samples = np.asarray(samples, dtype=np.float32).reshape(-1)
-        if len(samples) == 0:
+        if len(samples) == 0 and session_id is None:
             raise audio_input.EmptyAudio('The recording is empty.')
         self._forget_old_jobs()
         with self._jobs_lock:
@@ -174,10 +220,128 @@ class TranscriptionService:
             if active >= MAX_PENDING_JOBS:
                 raise QueueFull()
             job = Job(id=uuid.uuid4().hex[:16], language_mode=language_mode, source=source,
-                      audio_path=None, ext='.pcm', source_name='dictation', samples=samples)
+                      audio_path=None, ext='.pcm', source_name='dictation', samples=samples,
+                      session_id=session_id)
             self._jobs[job.id] = job
         self._queues['interactive'].put(job.id)
         return job
+
+    # ── Live dictation: pieces recognized while the user is still talking ──
+    def add_live_piece(self, session_id: str, index: int, samples, language_mode: str) -> int:
+        """Queue piece `index` (0, 1, 2…) of a live dictation; the first piece
+        opens the session. Returns how many pieces the session has."""
+        if not _SESSION_ID.match(session_id or ''):
+            raise LiveSessionError('Invalid dictation session.')
+        samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+        self._forget_old_live_sessions()
+        with self._jobs_lock:
+            session = self._live.get(session_id)
+            if session is None:
+                if index != 0:
+                    raise LiveSessionError('That dictation is no longer available; please dictate again.')
+                self._check_language(language_mode)
+                if len(self._live) >= MAX_LIVE_SESSIONS:
+                    raise QueueFull()
+                session = LiveSession(id=session_id, language_mode=language_mode,
+                                      job=Job(id=session_id, language_mode=language_mode,
+                                              source='recording', audio_path=None, ext='.pcm'))
+                session.thread = threading.Thread(target=self._live_worker, args=(session,),
+                                                  daemon=True, name=f'santa-live-{session_id[:6]}')
+                self._live[session_id] = session
+                session.thread.start()
+            if index != len(session.parts):
+                if index < len(session.parts):
+                    return len(session.parts)            # a retried send: already have it
+                raise LiveSessionError('A piece of this dictation went missing; please dictate again.')
+            part = LivePart(samples=samples)
+            session.parts.append(part)
+        session.pending.put(part)
+        return len(session.parts)
+
+    def cancel_live(self, session_id: str) -> bool:
+        session = self._take_live_session(session_id)
+        if session is None:
+            return False
+        session.job.cancel_event.set()
+        session.pending.put(None)
+        return True
+
+    def _take_live_session(self, session_id: str) -> Optional[LiveSession]:
+        with self._jobs_lock:
+            return self._live.pop(session_id, None)
+
+    def _forget_old_live_sessions(self) -> None:
+        cutoff = time.time() - LIVE_TTL_SECONDS
+        with self._jobs_lock:
+            stale = [sid for sid, sess in self._live.items() if sess.created < cutoff]
+        for sid in stale:
+            self.cancel_live(sid)
+
+    def _live_worker(self, session: LiveSession) -> None:
+        """Recognize pieces in order as they arrive. A failed piece keeps its
+        audio and is retried once when the dictation finishes."""
+        while True:
+            part = session.pending.get()
+            if part is None or session.job.cancel_event.is_set():
+                return
+            try:
+                self._recognize_live_part(session, part)
+            except TranscriptionCancelled:
+                return
+
+    def _recognize_live_part(self, session: LiveSession, part: LivePart) -> None:
+        s = self.settings.get()
+        if session.params is None:
+            session.params = resolve_decode_params(session.language_mode, s['hinglish_strategy'],
+                                                   s['user_prompt'])
+        try:
+            part.raw = self._recognize(session.job, part.samples, session.params, s)
+            part.error = None
+        except TranscriptionCancelled:
+            raise
+        except Exception as exc:
+            logger.warning('live session %s: piece failed (%s)', session.id, type(exc).__name__)
+            part.error = type(exc).__name__
+            return
+        # Auto-detect: the first piece decides the language for the rest, so a
+        # long dictation can't flip language halfway.
+        if session.params.language is None and part.raw.get('detected_language'):
+            session.params = replace(session.params, language=part.raw['detected_language'])
+
+    @staticmethod
+    def _live_tail(samples, max_duration_s: float):
+        """The audio recorded after the last piece. It may be empty or silent
+        (the user stopped right at a pause): then there is simply no tail."""
+        if samples is None or len(samples) == 0:
+            return None
+        try:
+            return audio_input.check_samples(samples, max_duration_s)
+        except audio_input.EmptyAudio:
+            return None
+
+    def _finish_live(self, job: Job, session: LiveSession, tail, s: dict):
+        """Wait for the pieces still running, recognize the tail with the
+        session's language, and join everything into one raw result."""
+        session.pending.put(None)
+        job.state, job.progress = 'transcribing', None
+        session.job.cancel_event = job.cancel_event          # cancelling the job stops the pieces
+        while session.thread.is_alive():
+            session.thread.join(0.05)
+            if job.cancel_event.is_set():
+                raise TranscriptionCancelled()
+        for part in session.parts:                        # redo a failed piece once
+            if part.raw is None:
+                self._recognize_live_part(session, part)
+                if part.raw is None:
+                    raise RuntimeError(f'live piece failed twice ({part.error})')
+        params = session.params or resolve_decode_params(session.language_mode, s['hinglish_strategy'],
+                                                         s['user_prompt'])
+        pieces = [(part.raw, len(part.samples) / 16000.0) for part in session.parts]
+        if tail is not None:
+            pieces.append((self._recognize(job, tail.samples, params, s), tail.duration_s))
+        if job.cancel_event.is_set():
+            raise TranscriptionCancelled()
+        return merge_live_pieces(pieces, len(session.parts)), sum(sec for _, sec in pieces)
 
     @staticmethod
     def wait(job: Job, timeout: float = None) -> bool:
@@ -273,7 +437,11 @@ class TranscriptionService:
         started = time.time()
         timings = {'queued': round(started - job.created, 3)}
         job.state = 'decoding'
-        if job.samples is not None:
+        session = self._take_live_session(job.session_id) if job.session_id else None
+        if session is not None:
+            decoded = self._live_tail(job.samples, duration_limit_seconds(s))
+            job.samples = None
+        elif job.samples is not None:
             decoded = audio_input.check_samples(job.samples, duration_limit_seconds(s))
             job.samples = None
         else:
@@ -290,28 +458,16 @@ class TranscriptionService:
 
         opts = resolve_options(job, s)
         timestamps = self._wants_export(job, s) or opts['diarize']
-        raw = None
-        # Fast path: Metal accelerator ready. Long audio is split at pauses into
-        # <= 28 s pieces. Any doubt about the output -> CPU engine for the whole job.
-        if self._accel_wanted(s) and self.accel.ready() and not params.multilingual:
-            job.state, job.progress = 'transcribing', None
-            try:
-                raw = self._gpu_transcribe(decoded.samples, params, job, timestamps=timestamps)
-            except accel_cpp.AcceleratorError as exc:
-                logger.info('job %s: GPU fast path rejected (%s); using CPU engine', job.id, exc)
-                raw = None
-
-        if raw is None:
-            job.state = 'waiting_model'
-            model = self.models.wait_ready(s['model'], cancel_event=job.cancel_event)
-            job.state, job.progress = 'transcribing', 0.0
-            raw = self._transcribe_fn(model, decoded.samples, params, beam_size=s['beam_size'],
-                                      vad_filter=s['vad_filter'], cancel_event=job.cancel_event,
-                                      on_progress=progress)
-            raw.setdefault('engine', 'faster-whisper · CPU')
+        if session is not None:
+            raw, duration_s = self._finish_live(job, session, decoded, s)
+            timings['live_pieces'] = len(session.parts)
+        else:
+            raw = self._recognize(job, decoded.samples, params, s, timestamps=timestamps,
+                                  on_progress=progress)
+            duration_s = decoded.duration_s
         timings['transcribe'] = round(time.time() - started - timings['decode'], 3)
         model_key = s['model']
-        result = self._build_result(job, raw, decoded.duration_s, model_key, params, s)
+        result = self._build_result(job, raw, duration_s, model_key, params, s)
         if self._wants_polish(job, s, opts) and result['text']:
             polish_started = time.time()
             self._polish(job, result, s)
@@ -328,12 +484,12 @@ class TranscriptionService:
                 logger.warning('job %s: export failed: %s', job.id, exc)
         if s['history_enabled'] and result['text']:
             self.history.add(result['text'], job.language_mode, result['detected_language'],
-                             model_key, decoded.duration_s, raw_text=result['raw_text'])
+                             model_key, duration_s, raw_text=result['raw_text'])
         timings['total'] = round(time.time() - started, 3)
         result['timings'] = timings
         # Log sizes and timings only — never transcript content.
         logger.info('job %s: %.1fs audio -> %d chars in %.2fs (%s, %s) stages %s', job.id,
-                    decoded.duration_s, len(result['text']), raw['transcribe_seconds'],
+                    duration_s, len(result['text']), raw['transcribe_seconds'],
                     model_key, job.language_mode, timings)
         self._finish(job, 'done', result=result)
 
@@ -460,6 +616,27 @@ class TranscriptionService:
                     sp['name'], sp['known'] = entry.get('name', name), True
         return entry
 
+    # ── Recognition (shared by whole jobs and live dictation pieces) ─────
+    def _recognize(self, job: Job, samples, params, s: dict, timestamps: bool = False,
+                   on_progress=None) -> dict:
+        """Audio -> raw result. Fast path: Metal accelerator ready; long audio is
+        split at pauses into <= 28 s pieces. Any doubt about its output -> CPU
+        engine for the whole clip."""
+        if self._accel_wanted(s) and self.accel.ready() and not params.multilingual:
+            job.state, job.progress = 'transcribing', None
+            try:
+                return self._gpu_transcribe(samples, params, job, timestamps=timestamps)
+            except accel_cpp.AcceleratorError as exc:
+                logger.info('job %s: GPU fast path rejected (%s); using CPU engine', job.id, exc)
+        job.state = 'waiting_model'
+        model = self.models.wait_ready(s['model'], cancel_event=job.cancel_event)
+        job.state, job.progress = 'transcribing', 0.0
+        raw = self._transcribe_fn(model, samples, params, beam_size=s['beam_size'],
+                                  vad_filter=s['vad_filter'], cancel_event=job.cancel_event,
+                                  on_progress=on_progress)
+        raw.setdefault('engine', 'faster-whisper · CPU')
+        return raw
+
     def _gpu_transcribe(self, samples, params, job: Job, timestamps: bool = False) -> dict:
         if len(samples) / 16000.0 <= accel_cpp.MAX_CLIP_SECONDS:
             return self.accel.transcribe(samples, params, cancel_event=job.cancel_event, timestamps=timestamps)
@@ -569,6 +746,25 @@ class TranscriptionService:
         with self._jobs_lock:
             for jid in [j.id for j in self._jobs.values() if j.finished and j.finished < cutoff]:
                 del self._jobs[jid]
+
+
+def merge_live_pieces(pieces: list, live_count: int) -> dict:
+    """[(raw result, seconds)] in recording order -> one raw result with
+    segment times shifted onto a single timeline."""
+    segments, offset, seconds = [], 0.0, 0.0
+    detected, probability, engine = None, None, ''
+    for raw, duration in pieces:
+        for seg in raw['segments']:
+            segments.append({'start': round(seg['start'] + offset, 2),
+                             'end': round(seg['end'] + offset, 2), 'text': seg['text']})
+        offset += duration
+        seconds += raw.get('transcribe_seconds') or 0.0
+        detected = detected or raw.get('detected_language')
+        probability = probability if probability is not None else raw.get('language_probability')
+        engine = raw.get('engine') or engine
+    note = f'{live_count} piece{"s" if live_count != 1 else ""} done while you spoke'
+    return {'segments': segments, 'detected_language': detected, 'language_probability': probability,
+            'transcribe_seconds': round(seconds, 2), 'engine': f'{engine} ({note})'}
 
 
 def _output_text(native: str, job: Job, s: dict) -> tuple:

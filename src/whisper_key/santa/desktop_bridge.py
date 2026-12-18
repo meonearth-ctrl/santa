@@ -8,7 +8,8 @@
 #   * the Metal fast path and Unicode-safe post-processing are shared.
 # Audio goes over as raw PCM in a single request that returns the finished text
 # (no WAV file, no decoder, no polling), and silent taps never leave the Mac's
-# recorder.
+# recorder. Long dictations are sent in pieces while they are being spoken
+# (santa/live.py); the final request then carries only the tail.
 # Selected with `whisper.backend: santa` in ~/.whisperkey/user_settings.yaml
 # (santa-dictation sets this for you).
 
@@ -78,6 +79,33 @@ def _format_timings(timings: Optional[dict]) -> str:
     return '[' + ' · '.join(parts) + ']' if parts else ''
 
 
+# ── Live dictation (santa/live.py): pieces sent while the user is talking ─────
+class LiveTail(np.ndarray):
+    """The audio recorded after the last live piece. It carries its session id
+    so the final request finishes exactly that dictation and no other."""
+    santa_session = None
+
+
+def as_live_tail(samples: np.ndarray, session_id: str) -> 'LiveTail':
+    tail = np.asarray(samples, dtype=np.float32).reshape(-1).view(LiveTail)
+    tail.santa_session = session_id
+    return tail
+
+
+def send_live_piece(session_id: str, index: int, samples: np.ndarray) -> None:
+    """Raises on any failure; the caller then keeps the audio for the end."""
+    _request('POST', f'/api/dictate/piece?session={session_id}&index={index}',
+             body=samples_to_pcm16(samples), headers={'Content-Type': 'application/octet-stream'},
+             timeout=10)
+
+
+def cancel_live_session(session_id: str) -> None:
+    try:
+        _request('POST', f'/api/dictate/cancel?session={session_id}', body=b'', timeout=3)
+    except Exception:
+        pass                         # the server forgets abandoned sessions on its own
+
+
 # ── Engine adapter (mirrors WhisperEngine's public surface) ──────────────────
 class SantaHttpEngine:
     def __init__(self, model_key: str = 'santa', device: str = 'cpu', compute_type: str = 'int8',
@@ -103,11 +131,14 @@ class SantaHttpEngine:
         return False
 
     def transcribe_audio(self, audio_data: Optional[np.ndarray]) -> Optional[str]:
-        if audio_data is None or len(audio_data) == 0:
-            return None
-        if is_silent_clip(audio_data):
-            print('   · Nothing was said (silent clip skipped).')
-            return None
+        session = getattr(audio_data, 'santa_session', None)
+        query = f'wait={DICTATE_WAIT_SECONDS}' + (f'&session={session}' if session else '')
+        if session is None:
+            if audio_data is None or len(audio_data) == 0:
+                return None
+            if is_silent_clip(audio_data):
+                print('   · Nothing was said (silent clip skipped).')
+                return None
         if not ensure_server(wait_seconds=20):
             print('   ✗ Santa server is not running.')
             return None
@@ -115,8 +146,8 @@ class SantaHttpEngine:
             # One request: raw PCM in, finished result out. The server uses the
             # language chosen in the Santa window, so no settings round trip.
             started = time.time()
-            job = _request('POST', f'/api/dictate?wait={DICTATE_WAIT_SECONDS}',
-                           body=samples_to_pcm16(audio_data),
+            job = _request('POST', f'/api/dictate?{query}',
+                           body=samples_to_pcm16(np.asarray(audio_data)),
                            headers={'Content-Type': 'application/octet-stream'},
                            timeout=DICTATE_WAIT_SECONDS + 15)
             # Only a very long recording outlives the wait: keep checking.

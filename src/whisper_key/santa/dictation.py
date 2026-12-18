@@ -32,6 +32,7 @@ def main() -> int:
     _headless_permission_handling()
     _tap_to_latch()
     _paste_permission_guard()
+    _live_transcription()
 
     from ..main import main as whisper_local_main
     sys.argv = [sys.argv[0]]
@@ -151,6 +152,64 @@ def _paste_permission_guard() -> None:
         return True
 
     cm_module.ClipboardManager._clipboard_paste = guarded
+
+
+def _live_transcription() -> None:
+    """Transcribe long dictations while they are spoken (santa/live.py): each
+    recording gets a LiveDictation that sends finished pieces to the server;
+    stopping returns only the audio after the last piece, tagged with the
+    session so the bridge finishes that dictation."""
+    import numpy as np
+    from .. import audio_recorder as ar_module
+    from . import desktop_bridge
+    from .live import LiveDictation
+
+    recorder_cls = ar_module.AudioRecorder
+    original_start = recorder_cls.start_recording
+    original_stop = recorder_cls.stop_recording
+    original_cancel = recorder_cls.cancel_recording
+
+    def start(self):
+        started = original_start(self)
+        if started:
+            try:
+                self._santa_live = LiveDictation(self, desktop_bridge.send_live_piece)
+                self._santa_live.start()
+            except Exception as exc:
+                self._santa_live = None
+                print(f'   ⚠ Live transcription unavailable: {type(exc).__name__}')
+        return started
+
+    def stop(self):
+        live, self._santa_live = getattr(self, '_santa_live', None), None
+        if live is None:
+            return original_stop(self)
+        live.finish()
+        if not live.has_pieces or not self.is_recording:
+            return original_stop(self)
+        with self._buffer_lock:
+            snapshot = list(self._buffer)
+            self.is_recording = False
+            self._buffer.clear()
+        raw_tail = live.tail(snapshot)
+        audio = self._build_audio_array([raw_tail]) if len(raw_tail) else None
+        tail = audio if audio is not None else np.zeros(0, dtype=np.float32)
+        print(f'   ✓ {live.pieces_sent} piece(s) already transcribed while you spoke')
+        return desktop_bridge.as_live_tail(tail, live.session_id)
+
+    def cancel(self):
+        live, self._santa_live = getattr(self, '_santa_live', None), None
+        if live is not None:
+            live.finish()
+            if live.has_pieces:
+                import threading
+                threading.Thread(target=desktop_bridge.cancel_live_session,
+                                 args=(live.session_id,), daemon=True).start()
+        return original_cancel(self)
+
+    recorder_cls.start_recording = start
+    recorder_cls.stop_recording = stop
+    recorder_cls.cancel_recording = cancel
 
 
 if __name__ == '__main__':
