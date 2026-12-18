@@ -28,7 +28,8 @@ from importlib import resources
 from urllib.parse import urlparse, parse_qs, unquote
 
 from . import __version__, APP_NAME, phone
-from .audio_input import AudioInputError, check_upload, new_temp_path, remove_temp, decode_path
+from .audio_input import (AudioInputError, check_upload, new_temp_path, remove_temp, decode_path,
+                          pcm16_to_samples)
 from .languages import language_modes_for_ui, hinglish_strategies_for_ui, UnknownLanguageMode
 from .models import catalog_for_ui, total_ram_gb, CATALOG
 from .service import TranscriptionService, QueueFull
@@ -249,6 +250,8 @@ class SantaHandler(BaseHTTPRequestHandler):
                 return
         if path == '/api/transcribe':
             return self._transcribe(parse_qs(url.query), device)
+        if path == '/api/dictate':
+            return self._dictate(parse_qs(url.query))
         if path == '/api/transcribe-source':
             return self._transcribe_source()
         if path.startswith('/api/jobs/') and path.endswith('/cancel'):
@@ -382,6 +385,43 @@ class SantaHandler(BaseHTTPRequestHandler):
         if wait:
             return self._answer_when_done(job, wait, (query.get('format') or ['json'])[0])
         return self._json(202, job.public())
+
+    def _dictate(self, query: dict):
+        """Hotkey dictation in one request: the body is raw 16 kHz mono 16-bit
+        PCM, transcribed straight from memory, and the answer is sent when the
+        job finishes (202 + job if it takes longer than the wait). Mac only."""
+        if self._mac_only():
+            return
+        svc = self.server.service
+        limit = upload_limit_bytes(svc.settings.get())
+        try:
+            length = int(self.headers.get('Content-Length', '0'))
+        except ValueError:
+            length = -1
+        if length <= 0:
+            return self._error(400, 'empty_audio', 'No audio received.')
+        if length > limit:
+            return self._error(413, 'audio_too_large',
+                               f'Recording is {length / 1e6:.0f} MB; the limit is {limit / 1e6:.0f} MB.')
+        language = (query.get('language') or [svc.settings.get()['language']])[0]
+        body = self._read_exact(length)
+        if body is None:
+            return self._error(400, 'upload_interrupted', 'The recording was cut off. Please try again.')
+        try:
+            samples = pcm16_to_samples(body)
+            job = svc.submit_samples(samples, language)
+        except AudioInputError as exc:
+            return self._error(400, exc.code, exc.message)
+        except UnknownLanguageMode as exc:
+            return self._error(400, 'bad_language', str(exc))
+        except QueueFull as exc:
+            return self._error(429, exc.code, exc.message)
+        try:
+            wait = min(MAX_WAIT_SECONDS, max(1, int((query.get('wait') or ['120'])[0])))
+        except ValueError:
+            wait = 120
+        done = svc.wait(job, wait)
+        return self._json(200 if done else 202, job.public())
 
     def _answer_when_done(self, job, wait: str, fmt: str):
         """One-request mode for iOS Shortcuts: block until the job finishes."""

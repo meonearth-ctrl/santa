@@ -2,8 +2,11 @@
 # Delivers transcribed text to the active app: either pastes (clipboard + Ctrl/Cmd+V,
 # restoring the user's prior clipboard) or types it directly via SendInput, with an
 # optional auto-Enter for chat apps. Cross-platform through the platform.keyboard layer.
+# The prior clipboard is restored on a background timer, so the app is ready for
+# the next dictation the moment the paste keystroke has been sent.
 
 import logging
+import threading
 import time
 from typing import Optional
 
@@ -31,6 +34,9 @@ class ClipboardManager:
         self.type_auto_enter_delay = type_auto_enter_delay
         self.type_auto_enter_delay_per_100_chars = type_auto_enter_delay_per_100_chars
         keyboard.set_delay(macos_key_simulation_delay)
+        # (original clipboard, text we pasted, timer) while a restore is pending
+        self._pending_restore = None
+        self._restore_lock = threading.Lock()
         if self.delivery_method == "paste":
             self._test_clipboard_access()
         self._print_status()
@@ -130,7 +136,9 @@ class ClipboardManager:
         try:
             original_content = None
             if self.paste_preserve_clipboard:
-                original_content = pyperclip.paste()
+                original_content = self._take_pending_original()
+                if original_content is None:
+                    original_content = pyperclip.paste()
 
             if not self.copy_text(text):
                 return False
@@ -141,14 +149,47 @@ class ClipboardManager:
             print("   ✓ Auto-pasted via key simulation")
 
             if original_content is not None:
-                time.sleep(self.paste_clipboard_restore_delay)
-                pyperclip.copy(original_content)
+                self._schedule_restore(original_content, text)
 
             return True
 
         except Exception as e:
             self.logger.error(f"Failed to simulate paste keypress: {e}")
             return False
+
+    # ── Background clipboard restore ─────────────────────────────────────
+    def _schedule_restore(self, original_content: str, pasted_text: str) -> None:
+        """Put the user's clipboard back after the target app has had time to
+        read the paste, without blocking the next dictation."""
+        timer = threading.Timer(self.paste_clipboard_restore_delay, self._restore_clipboard)
+        timer.daemon = True
+        with self._restore_lock:
+            self._pending_restore = (original_content, pasted_text, timer)
+        timer.start()
+
+    def _restore_clipboard(self) -> None:
+        with self._restore_lock:
+            pending, self._pending_restore = self._pending_restore, None
+        if pending is None:
+            return
+        original_content, pasted_text, _ = pending
+        try:
+            # The user copied something new meanwhile: theirs wins.
+            if pyperclip.paste() == pasted_text:
+                pyperclip.copy(original_content)
+        except Exception as e:
+            self.logger.warning(f"Could not restore clipboard: {e}")
+
+    def _take_pending_original(self) -> Optional[str]:
+        """A second paste before the first restore ran: cancel that restore and
+        carry its original clipboard forward, so it is never lost."""
+        with self._restore_lock:
+            pending, self._pending_restore = self._pending_restore, None
+        if pending is None:
+            return None
+        original_content, _, timer = pending
+        timer.cancel()
+        return original_content
 
     def execute_delivery(self, text: str) -> bool:
         if self.delivery_method == "type":

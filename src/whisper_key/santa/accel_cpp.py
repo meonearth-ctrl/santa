@@ -112,12 +112,30 @@ class MetalAccelerator:
                           beam_search={'beam_size': BEAM_SIZE, 'patience': -1.0},
                           n_threads=4, no_timestamps=True, print_progress=False,
                           print_realtime=False, redirect_whispercpp_logs_to=self._log_path or None)
+            load_seconds = round(time.time() - started, 2)
+            self.status = {'state': 'loading', 'message': 'Warming up the GPU fast path…'}
+            warmup_seconds = self._warmup(model)
             self._model = model
             self.status = {'state': 'ready', 'message': 'GPU fast path ready (Metal).',
-                           'load_seconds': round(time.time() - started, 2)}
+                           'load_seconds': load_seconds, 'warmup_seconds': warmup_seconds}
         except Exception as exc:
             logger.warning('Metal accelerator unavailable: %s: %s', type(exc).__name__, exc)
             self.status = {'state': 'error', 'message': f'GPU fast path failed to load ({type(exc).__name__}); using CPU.'}
+
+    @staticmethod
+    def _warmup(model):
+        """One throwaway decode of a second of silence before the first real
+        clip: Metal builds its GPU pipelines and buffers on first use, which
+        otherwise lands on the user's first dictation. Failure is harmless."""
+        try:
+            import numpy as np
+            started = time.time()
+            model.transcribe(np.zeros(16000, dtype=np.float32), language='en',
+                             initial_prompt='', no_timestamps=True)
+            return round(time.time() - started, 2)
+        except Exception as exc:
+            logger.info('Metal warm-up skipped: %s', type(exc).__name__)
+            return None
 
     def transcribe(self, samples, params, cancel_event=None, timestamps: bool = False) -> dict:
         """Same result shape as models.run_transcription. Raises AcceleratorError

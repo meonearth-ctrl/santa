@@ -10,6 +10,8 @@
 # explicit, labelled translation to English/Arabic. It has no knowledge of HTTP,
 # browsers, hotkeys or the clipboard, so the Mac window, the iPhone page and the
 # floating assistant all call the same code.
+# Hotkey dictation uses submit_samples(): 16 kHz samples already in memory, no
+# temp file or decoder, and the caller blocks on wait() instead of polling.
 
 import logging
 import queue
@@ -19,6 +21,7 @@ import uuid
 from dataclasses import dataclass, field, replace
 from typing import Optional
 
+import numpy as np
 import os
 import re
 
@@ -49,7 +52,7 @@ class Job:
     id: str
     language_mode: str
     source: str                      # 'recording' | 'upload' | 'watch' | 'path' | 'link' | 'api'
-    audio_path: Optional[str]        # file to decode (None for a link until it is downloaded)
+    audio_path: Optional[str]        # file to decode (None for a link or in-memory samples)
     ext: str
     options: dict = field(default_factory=dict)   # per-job overrides: output_language, diarize, num_speakers
     url: Optional[str] = None        # link jobs: downloaded by the worker
@@ -63,6 +66,8 @@ class Job:
     error: Optional[dict] = None
     finished: Optional[float] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    done_event: threading.Event = field(default_factory=threading.Event)   # set by _finish
+    samples: Optional[np.ndarray] = None   # dictation: 16 kHz float32, dropped once decoded
     voiceprints: dict = field(default_factory=dict)   # 'Speaker N' -> (vector, seconds); never sent out
 
     def public(self) -> dict:
@@ -155,6 +160,30 @@ class TranscriptionService:
         self._queues[lane].put(job.id)
         return job
 
+    def submit_samples(self, samples, language_mode: str, source: str = 'recording') -> Job:
+        """Hotkey dictation: 16 kHz mono samples already in memory. Skips the
+        temp file and the decoder; always the interactive lane."""
+        self._check_language(language_mode)
+        samples = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if len(samples) == 0:
+            raise audio_input.EmptyAudio('The recording is empty.')
+        self._forget_old_jobs()
+        with self._jobs_lock:
+            active = sum(1 for j in self._jobs.values()
+                         if j.lane == 'interactive' and j.state not in ('done', 'error', 'cancelled'))
+            if active >= MAX_PENDING_JOBS:
+                raise QueueFull()
+            job = Job(id=uuid.uuid4().hex[:16], language_mode=language_mode, source=source,
+                      audio_path=None, ext='.pcm', source_name='dictation', samples=samples)
+            self._jobs[job.id] = job
+        self._queues['interactive'].put(job.id)
+        return job
+
+    @staticmethod
+    def wait(job: Job, timeout: float = None) -> bool:
+        """Block until the job is done, failed or cancelled. False on timeout."""
+        return job.done_event.wait(timeout)
+
     def submit_source(self, source: str, language_mode: str, options: dict = None) -> Job:
         """A pasted local file path (read in place, never moved) or a web link
         (downloaded by the worker into a private temp file)."""
@@ -201,11 +230,9 @@ class TranscriptionService:
         """Convenience for scripts/benchmarks: submit and wait."""
         job = self.submit(audio_bytes, filename, language_mode, source='api')
         deadline = None if timeout is None else time.time() + timeout
-        while job.state not in ('done', 'error', 'cancelled'):
-            if deadline and time.time() > deadline:
-                self.cancel(job.id)
-                raise TimeoutError('transcription timed out')
-            time.sleep(0.05)
+        if not self.wait(job, None if deadline is None else max(0.0, deadline - time.time())):
+            self.cancel(job.id)
+            raise TimeoutError('transcription timed out')
         return job.public()
 
     # ── Worker ───────────────────────────────────────────────────────────
@@ -243,9 +270,16 @@ class TranscriptionService:
             job.audio_path, job.source_name = links.download_link(
                 job.url, upload_limit_bytes(s), job.cancel_event, download_progress)
             job.progress = None
+        started = time.time()
+        timings = {'queued': round(started - job.created, 3)}
         job.state = 'decoding'
-        decoded = audio_input.decode_path(job.audio_path, duration_limit_seconds(s))
+        if job.samples is not None:
+            decoded = audio_input.check_samples(job.samples, duration_limit_seconds(s))
+            job.samples = None
+        else:
+            decoded = audio_input.decode_path(job.audio_path, duration_limit_seconds(s))
         self._release_audio(job)   # decoded samples are in memory; drop the temp file now
+        timings['decode'] = round(time.time() - started, 3)
         if job.cancel_event.is_set():
             raise TranscriptionCancelled()
 
@@ -275,10 +309,13 @@ class TranscriptionService:
                                       vad_filter=s['vad_filter'], cancel_event=job.cancel_event,
                                       on_progress=progress)
             raw.setdefault('engine', 'faster-whisper · CPU')
+        timings['transcribe'] = round(time.time() - started - timings['decode'], 3)
         model_key = s['model']
         result = self._build_result(job, raw, decoded.duration_s, model_key, params, s)
         if self._wants_polish(job, s, opts) and result['text']:
+            polish_started = time.time()
             self._polish(job, result, s)
+            timings['polish'] = round(time.time() - polish_started, 3)
         if opts['diarize'] and result['segments']:
             self._add_speakers(job, result, decoded.samples, opts, s)
         if opts['output_language'] != 'same' and result['text']:
@@ -292,10 +329,12 @@ class TranscriptionService:
         if s['history_enabled'] and result['text']:
             self.history.add(result['text'], job.language_mode, result['detected_language'],
                              model_key, decoded.duration_s, raw_text=result['raw_text'])
+        timings['total'] = round(time.time() - started, 3)
+        result['timings'] = timings
         # Log sizes and timings only — never transcript content.
-        logger.info('job %s: %.1fs audio -> %d chars in %.2fs (%s, %s)', job.id,
+        logger.info('job %s: %.1fs audio -> %d chars in %.2fs (%s, %s) stages %s', job.id,
                     decoded.duration_s, len(result['text']), raw['transcribe_seconds'],
-                    model_key, job.language_mode)
+                    model_key, job.language_mode, timings)
         self._finish(job, 'done', result=result)
 
     # ── Optional steps after recognition ─────────────────────────────────
@@ -522,6 +561,8 @@ class TranscriptionService:
         self._release_audio(job)
         job.progress = 1.0 if state == 'done' else job.progress
         job.finished = time.time()
+        job.samples = None
+        job.done_event.set()
 
     def _forget_old_jobs(self) -> None:
         cutoff = time.time() - JOB_TTL_SECONDS

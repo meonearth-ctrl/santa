@@ -3,6 +3,9 @@
 # uploaded file. Decoding uses faster-whisper's bundled PyAV decoder, so common
 # formats (WAV, MP3, M4A/AAC, OGG/Opus, WebM, FLAC, CAF) work without ffmpeg.
 # Temporary files are created in a private directory and always deleted.
+# Hotkey dictation skips files entirely: it sends raw 16 kHz PCM that is turned
+# into samples in memory (pcm16_to_samples), and silent clips never leave the
+# recorder (is_silent_clip).
 
 import os
 import tempfile
@@ -21,6 +24,14 @@ SUPPORTED_EXTENSIONS = {
 # Below this peak amplitude we treat a clip as silence (no speech possible).
 SILENCE_PEAK = 0.003
 MIN_DURATION_S = 0.3
+
+
+# Silent-clip check for short dictation clips: all three must hold. A soft
+# voice at a normal distance clears the 20 ms frame level easily.
+SILENT_CLIP_MAX_S = 4.0
+SILENT_CLIP_PEAK = 0.01
+SILENT_CLIP_RMS = 0.002
+SILENT_CLIP_FRAME_RMS = 0.0045
 
 
 class AudioInputError(Exception):
@@ -75,6 +86,42 @@ def decode_bytes(data: bytes, ext: str, max_duration_s: float) -> DecodedAudio:
         return decode_path(path, max_duration_s)
     finally:
         remove_temp(path)
+
+
+# ── In-memory PCM (hotkey dictation) ────────────────────────────────────────
+def samples_to_pcm16(samples) -> bytes:
+    """Float samples in [-1, 1] -> little-endian 16-bit PCM bytes."""
+    flat = np.clip(np.asarray(samples, dtype=np.float32).reshape(-1), -1.0, 1.0)
+    return (flat * 32767).astype('<i2').tobytes()
+
+
+def pcm16_to_samples(data: bytes) -> np.ndarray:
+    """Little-endian 16-bit mono PCM -> float32 samples, no file or decoder."""
+    if len(data) % 2:
+        raise UnsupportedAudio('The recording data is incomplete (odd number of bytes).')
+    return np.frombuffer(data, dtype='<i2').astype(np.float32) / 32768.0
+
+
+def is_silent_clip(samples, rate: int = SAMPLE_RATE) -> bool:
+    """True for a short clip with no speech at all (an accidental tap of the
+    hotkey), so it can be dropped without asking the speech model. Longer clips
+    always go to the model: quiet speech over a long take is not worth risking."""
+    audio = np.asarray(samples, dtype=np.float32).reshape(-1)
+    if len(audio) == 0:
+        return True
+    if len(audio) / rate > SILENT_CLIP_MAX_S:
+        return False
+    if float(np.max(np.abs(audio))) >= SILENT_CLIP_PEAK:
+        return False
+    if float(np.sqrt(np.mean(audio ** 2))) >= SILENT_CLIP_RMS:
+        return False
+    frame = rate // 50                                  # 20 ms
+    usable = len(audio) // frame * frame
+    if usable:
+        frames = audio[:usable].reshape(-1, frame)
+        if float(np.sqrt(np.mean(frames ** 2, axis=1)).max()) >= SILENT_CLIP_FRAME_RMS:
+            return False
+    return True
 
 
 def write_temp(data: bytes, ext: str) -> str:

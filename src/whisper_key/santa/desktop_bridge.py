@@ -6,10 +6,12 @@
 #   * one model in memory for both the Santa window and hotkey dictation,
 #   * the language chosen in the Santa window (incl. Hinglish) applies to both,
 #   * the Metal fast path and Unicode-safe post-processing are shared.
+# Audio goes over as raw PCM in a single request that returns the finished text
+# (no WAV file, no decoder, no polling), and silent taps never leave the Mac's
+# recorder.
 # Selected with `whisper.backend: santa` in ~/.whisperkey/user_settings.yaml
 # (santa-dictation sets this for you).
 
-import io
 import json
 import logging
 import os
@@ -18,10 +20,11 @@ import sys
 import time
 import urllib.error
 import urllib.request
-import wave
 from typing import Optional
 
 import numpy as np
+
+from .audio_input import is_silent_clip, samples_to_pcm16
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +32,7 @@ BASE_URL = os.environ.get('SANTA_URL', 'http://127.0.0.1:8765')
 LAST_RESULT = None      # last successful result, shown by the floating pill
 PASTE_BLOCKED = False   # set when macOS refused the paste (no Accessibility permission)
 _HEADERS = {'X-Santa': '1'}
+DICTATE_WAIT_SECONDS = 120   # the server answers within this; longer jobs are polled
 
 
 # ── Tiny HTTP client ─────────────────────────────────────────────────────────
@@ -65,15 +69,13 @@ def ensure_server(wait_seconds: float = 30.0) -> bool:
     return False
 
 
-def to_wav_bytes(samples: np.ndarray, rate: int = 16000) -> bytes:
-    pcm = (np.clip(np.asarray(samples, dtype=np.float32).flatten(), -1.0, 1.0) * 32767).astype('<i2')
-    buf = io.BytesIO()
-    with wave.open(buf, 'wb') as w:
-        w.setnchannels(1)
-        w.setsampwidth(2)
-        w.setframerate(rate)
-        w.writeframes(pcm.tobytes())
-    return buf.getvalue()
+def _format_timings(timings: Optional[dict]) -> str:
+    """'[transcribe 0.84s · polish 0.31s]' for the console (no transcript text)."""
+    if not timings:
+        return ''
+    parts = [f'{name} {seconds:.2f}s' for name, seconds in timings.items()
+             if name != 'total' and seconds >= 0.005]
+    return '[' + ' · '.join(parts) + ']' if parts else ''
 
 
 # ── Engine adapter (mirrors WhisperEngine's public surface) ──────────────────
@@ -103,23 +105,27 @@ class SantaHttpEngine:
     def transcribe_audio(self, audio_data: Optional[np.ndarray]) -> Optional[str]:
         if audio_data is None or len(audio_data) == 0:
             return None
+        if is_silent_clip(audio_data):
+            print('   · Nothing was said (silent clip skipped).')
+            return None
         if not ensure_server(wait_seconds=20):
             print('   ✗ Santa server is not running.')
             return None
         try:
-            language = _request('GET', '/api/settings').get('settings', {}).get('language', 'auto')
+            # One request: raw PCM in, finished result out. The server uses the
+            # language chosen in the Santa window, so no settings round trip.
             started = time.time()
-            # No length limit on dictation: allow extra time in proportion to the
-            # recording (CPU fallback + grammar correction on a very long take).
-            time_allowed = self.timeout + len(audio_data) / 16000.0
-            job = _request('POST', f'/api/transcribe?language={language}&filename=dictation.wav&source=recording',
-                           body=to_wav_bytes(audio_data), headers={'Content-Type': 'audio/wav'})
+            job = _request('POST', f'/api/dictate?wait={DICTATE_WAIT_SECONDS}',
+                           body=samples_to_pcm16(audio_data),
+                           headers={'Content-Type': 'application/octet-stream'},
+                           timeout=DICTATE_WAIT_SECONDS + 15)
+            # Only a very long recording outlives the wait: keep checking.
             while job['state'] not in ('done', 'error', 'cancelled'):
-                if time.time() - started > time_allowed:
+                if time.time() - started > self.timeout:
                     _request('POST', f"/api/jobs/{job['id']}/cancel", body=b'')
                     print('   ✗ Santa timed out.')
                     return None
-                time.sleep(0.08)
+                time.sleep(0.25)
                 job = _request('GET', f"/api/jobs/{job['id']}")
         except urllib.error.HTTPError as exc:
             try:
@@ -139,7 +145,8 @@ class SantaHttpEngine:
         global LAST_RESULT
         LAST_RESULT = result
         print(f"   ✓ Santa: {result['audio_seconds']:.1f}s → {len(result['text'])} chars in "
-              f"{time.time() - started:.1f}s ({result.get('engine')}, {result['language_mode']})")
+              f"{time.time() - started:.2f}s ({result.get('engine')}, {result['language_mode']}) "
+              f"{_format_timings(result.get('timings'))}")
         note = (result.get('polish') or {}).get('note')
         if note:
             print(f'   ⚠ {note}')
