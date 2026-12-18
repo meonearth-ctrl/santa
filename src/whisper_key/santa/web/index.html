@@ -193,6 +193,12 @@
           <option value="cpu">CPU only (faster-whisper)</option>
         </select></label>
       <p class="hint">The GPU fast path uses whisper.cpp with Large-v3 Turbo (extra ~550 MB download, once). If its output looks damaged, Santa silently redoes the clip on the CPU.</p>
+      <label class="field" id="englishEngineField"><span>English dictation</span>
+        <select id="englishEngineSel">
+          <option value="whisper">Whisper (same as every other language)</option>
+          <option value="parakeet">Parakeet — faster, English only (Apple GPU)</option>
+        </select></label>
+      <p class="hint" id="englishEngineHint">Only used when the language is set to English. Hindi, Hinglish, Arabic, Bengali and files always use Whisper. Parakeet has no custom vocabulary. First use downloads its model once.</p>
       <button type="button" id="loadModelBtn" class="secondary">Load / download this model</button>
     </fieldset>
     <fieldset class="mac-only">

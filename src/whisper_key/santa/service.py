@@ -28,7 +28,7 @@ import numpy as np
 import os
 import re
 
-from . import audio_input, textproc, accel_cpp, export, links, polish, speakers, translate
+from . import audio_input, textproc, accel_cpp, accel_parakeet, export, links, polish, speakers, translate
 from .history import HistoryStore
 from .languages import (LANGUAGE_MODES, WHISPER_LANGUAGE_NAMES, resolve_decode_params,
                         UnknownLanguageMode, language_name)
@@ -117,12 +117,14 @@ class LiveSession:
 class TranscriptionService:
     def __init__(self, settings: SettingsStore = None, model_manager: ModelManager = None,
                  history: HistoryStore = None, transcribe_fn=None, accelerator=None,
-                 polisher: polish.OllamaPolisher = None):
+                 polisher: polish.OllamaPolisher = None, english_engine=None):
         self.settings = settings or SettingsStore()
         s = self.settings.get()
         self.models = model_manager or ModelManager(s['compute_type'], s['cpu_threads'])
         # Optional Metal fast path for short clips (None in tests / other platforms).
         self.accel = accelerator
+        # Optional Parakeet engine for English dictation (None in tests / elsewhere).
+        self.parakeet = english_engine
         self.history = history or HistoryStore(self.settings.home)
         self._transcribe_fn = transcribe_fn or run_transcription   # injectable for tests
         self.speakers = speakers.SpeakerEngine(self.settings.home)   # models download on first use
@@ -142,6 +144,8 @@ class TranscriptionService:
         self.models.ensure_loading(s['model'], s['compute_type'], s['cpu_threads'])
         if self._accel_wanted(s):
             self.accel.ensure_loading()
+        if self.parakeet is not None and s['english_engine'] == 'parakeet':
+            self.parakeet.ensure_loading()
 
     def _accel_wanted(self, s: dict) -> bool:
         return (self.accel is not None and s['engine'] == 'auto'
@@ -152,8 +156,10 @@ class TranscriptionService:
             active = [j.id for j in self._jobs.values() if j.state not in ('done', 'error', 'cancelled')]
         s = self.settings.get()
         accel = self.accel.get_status() if self._accel_wanted(s) else None
+        parakeet = self.parakeet.get_status() if (self.parakeet is not None
+                                                  and s['english_engine'] == 'parakeet') else None
         return {'model': self.models.get_status(), 'accelerator': accel, 'active_jobs': active,
-                'polish': self.polish_status(s)}
+                'polish': self.polish_status(s), 'english_engine': parakeet}
 
     def polish_status(self, s: dict = None) -> dict:
         """Clean-up level plus whether the local grammar model is ready to use."""
@@ -621,7 +627,13 @@ class TranscriptionService:
                    on_progress=None) -> dict:
         """Audio -> raw result. Fast path: Metal accelerator ready; long audio is
         split at pauses into <= 28 s pieces. Any doubt about its output -> CPU
-        engine for the whole clip."""
+        engine for the whole clip. English dictation may go to Parakeet first."""
+        if self._parakeet_wanted(job, s):
+            job.state, job.progress = 'transcribing', None
+            try:
+                return self.parakeet.transcribe(samples, cancel_event=job.cancel_event)
+            except accel_parakeet.ParakeetError as exc:
+                logger.info('job %s: Parakeet failed (%s); using Whisper', job.id, exc)
         if self._accel_wanted(s) and self.accel.ready() and not params.multilingual:
             job.state, job.progress = 'transcribing', None
             try:
@@ -636,6 +648,13 @@ class TranscriptionService:
                                   on_progress=on_progress)
         raw.setdefault('engine', 'faster-whisper · CPU')
         return raw
+
+    def _parakeet_wanted(self, job: Job, s: dict) -> bool:
+        """Parakeet only for dictation set to English, and only once it is
+        loaded. Files and other languages always use Whisper."""
+        return (self.parakeet is not None and s['english_engine'] == 'parakeet'
+                and job.language_mode == 'en' and job.source == 'recording'
+                and self.parakeet.ready())
 
     def _gpu_transcribe(self, samples, params, job: Job, timestamps: bool = False) -> dict:
         if len(samples) / 16000.0 <= accel_cpp.MAX_CLIP_SECONDS:

@@ -44,6 +44,12 @@ fi
 CONSTRAINTS=()
 [ -f "$REPO/santa-app/constraints-mac.txt" ] && CONSTRAINTS=(-c "$REPO/santa-app/constraints-mac.txt")
 uv pip install --python "$VENV/bin/python" ${CONSTRAINTS[@]+"${CONSTRAINTS[@]}"} -e "$REPO[santa-gpu,santa-extras]" pytest
+# [santa-parakeet] is the optional faster English engine (Settings → English
+# dictation). Installed separately so a problem with it never stops the install.
+if [ "$(uname -m)" = "arm64" ]; then
+  uv pip install --python "$VENV/bin/python" ${CONSTRAINTS[@]+"${CONSTRAINTS[@]}"} -e "$REPO[santa-gpu,santa-extras,santa-parakeet]" \
+    || echo "Note: the optional Parakeet English engine could not be installed; Whisper is used for English."
+fi
 "$VENV/bin/python" -c "import faster_whisper, ctranslate2; print('faster-whisper', faster_whisper.__version__, '/ ctranslate2', ctranslate2.__version__)"
 
 # 4) ~/Applications/Santa.app — double-clickable, no Terminal window

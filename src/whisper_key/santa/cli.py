@@ -88,8 +88,10 @@ def main(argv=None) -> int:
     if args.model:
         settings.update({'model': args.model})
     from .accel_cpp import MetalAccelerator
+    from .accel_parakeet import ParakeetEngine
     service = TranscriptionService(settings=settings,
-                                   accelerator=MetalAccelerator(os.path.join(home, 'logs')))
+                                   accelerator=MetalAccelerator(os.path.join(home, 'logs')),
+                                   english_engine=ParakeetEngine())
     try:
         httpd = make_server(args.host, args.port, service)
     except OSError as exc:

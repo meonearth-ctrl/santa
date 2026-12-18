@@ -21,6 +21,9 @@ DEFAULTS = {
     'compute_type': 'int8',
     'cpu_threads': 0,              # 0 = automatic (cores - 2, max 8)
     'beam_size': 5,
+    # English dictation engine: 'whisper' (default) or 'parakeet' (NVIDIA
+    # Parakeet on the Apple GPU, English only; see santa/accel_parakeet.py).
+    'english_engine': 'whisper',
     'language': 'auto',
     'hinglish_strategy': DEFAULT_HINGLISH_STRATEGY,
     'hinglish_output': 'native',
@@ -64,6 +67,7 @@ _CHOICES = {
     'hinglish_output': set(HINGLISH_OUTPUTS),
     'compute_type': {'int8', 'int8_float32', 'float32'},
     'engine': {'auto', 'cpu'},
+    'english_engine': {'whisper', 'parakeet'},
     'watch_language': set(LANGUAGE_MODES),
     'output_language': {'same', 'en', 'ar'},
     'polish': set(POLISH_LEVELS),

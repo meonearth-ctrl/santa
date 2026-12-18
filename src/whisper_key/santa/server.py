@@ -52,7 +52,7 @@ _STATIC_FILES = {
     'manifest.webmanifest': 'application/manifest+json',
 }
 _LOOPBACK_NAMES = {'127.0.0.1', 'localhost', '[::1]', '::1'}
-_MODEL_SETTINGS = {'model', 'compute_type', 'cpu_threads', 'engine'}
+_MODEL_SETTINGS = {'model', 'compute_type', 'cpu_threads', 'engine', 'english_engine'}
 # What a paired phone may change (nothing that touches the Mac's files or models).
 _PHONE_SETTINGS = {'language', 'hinglish_output', 'output_language', 'user_prompt',
                    'diarize_files', 'num_speakers'}
@@ -652,6 +652,7 @@ class SantaHandler(BaseHTTPRequestHandler):
             'settings': settings,
             'model_status': svc.models.get_status(),
             'accelerator_available': bool(svc.accel and svc.accel.available()),
+            'parakeet_available': bool(getattr(svc, 'parakeet', None) and svc.parakeet.available()),
             'speakers_available': svc.speakers.available(),
             'phone_available': getattr(svc, 'phone', None) is not None,
         }

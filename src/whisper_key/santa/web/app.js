@@ -154,6 +154,8 @@ function fillSettingsForm() {
   $('modelSel').value = s.model;
   $('engineSel').value = s.engine;
   $('engineField').hidden = !ui.config.accelerator_available;
+  $('englishEngineSel').value = s.english_engine || 'whisper';
+  $('englishEngineField').hidden = $('englishEngineHint').hidden = !ui.config.parakeet_available;
   $('strategySel').value = s.hinglish_strategy;
   $('polishSel').value = s.polish;
   $('polishModelInput').value = s.polish_model;
@@ -910,7 +912,8 @@ function wire() {
         await saveSettings(common);
       } else {
         await saveSettings(Object.assign(common, {
-          model: $('modelSel').value, engine: $('engineSel').value, hinglish_strategy: $('strategySel').value,
+          model: $('modelSel').value, engine: $('engineSel').value,
+          english_engine: $('englishEngineSel').value, hinglish_strategy: $('strategySel').value,
           polish: $('polishSel').value, polish_model: $('polishModelInput').value.trim() || 'gemma3:4b',
           polish_files: $('polishFilesChk').checked, vad_filter: $('vadChk').checked,
           beam_size: Number($('beamSel').value),

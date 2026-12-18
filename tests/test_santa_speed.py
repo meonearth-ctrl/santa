@@ -407,5 +407,118 @@ class LiveEndpointTests(DictateEndpointTests):
         self.assertEqual(engine.transcribe_audio(tail), 'आज की meeting ठीक रही')
 
 
+
+# ── Optional Parakeet engine for English dictation ───────────────────────────
+class FakeParakeet:
+    def __init__(self, fail=False):
+        self.fail, self.calls = fail, 0
+
+    def ready(self):
+        return True
+
+    def available(self):
+        return True
+
+    def ensure_loading(self):
+        pass
+
+    def get_status(self):
+        return {'state': 'ready'}
+
+    def transcribe(self, samples, cancel_event=None):
+        from whisper_key.santa.accel_parakeet import ParakeetError
+        self.calls += 1
+        if self.fail:
+            raise ParakeetError('boom')
+        return {'segments': [{'start': 0.0, 'end': 1.0, 'text': ' parakeet heard this'}],
+                'detected_language': 'en', 'language_probability': None,
+                'transcribe_seconds': 0.01, 'engine': 'Parakeet test'}
+
+
+class ParakeetRoutingTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+
+    def service(self, parakeet, english_engine='parakeet'):
+        from whisper_key.santa.service import TranscriptionService
+        from whisper_key.santa.history import HistoryStore
+        from whisper_key.santa.settings import SettingsStore
+        from tests.test_santa import FakeModelManager, FakePolisher
+        self.fake = FakeTranscriber(text='whisper heard this')
+        svc = TranscriptionService(settings=SettingsStore(self.tmp.name), model_manager=FakeModelManager(),
+                                   history=HistoryStore(self.tmp.name), transcribe_fn=self.fake,
+                                   polisher=FakePolisher(), english_engine=parakeet)
+        svc.settings.update({'english_engine': english_engine, 'polish': 'off'})
+        return svc
+
+    def dictate(self, svc, language):
+        job = svc.submit_samples(tone(1.0), language)
+        self.assertTrue(svc.wait(job, 10))
+        self.assertEqual(job.state, 'done', job.error)
+        return job.result
+
+    def test_english_dictation_uses_parakeet(self):
+        parakeet = FakeParakeet()
+        result = self.dictate(self.service(parakeet), 'en')
+        self.assertEqual(result['text'], 'parakeet heard this')
+        self.assertEqual(result['engine'], 'Parakeet test')
+        self.assertEqual(len(self.fake.calls), 0)
+
+    def test_other_languages_and_auto_stay_on_whisper(self):
+        parakeet = FakeParakeet()
+        svc = self.service(parakeet)
+        for language in ('hi', 'hinglish', 'ar', 'bn', 'auto'):
+            self.assertEqual(self.dictate(svc, language)['text'].lower(), 'whisper heard this')
+        self.assertEqual(parakeet.calls, 0)
+
+    def test_setting_off_means_whisper(self):
+        parakeet = FakeParakeet()
+        result = self.dictate(self.service(parakeet, english_engine='whisper'), 'en')
+        self.assertEqual(result['text'].lower(), 'whisper heard this')
+        self.assertEqual(parakeet.calls, 0)
+
+    def test_failure_falls_back_to_whisper(self):
+        parakeet = FakeParakeet(fail=True)
+        result = self.dictate(self.service(parakeet), 'en')
+        self.assertEqual(result['text'].lower(), 'whisper heard this')
+        self.assertEqual(parakeet.calls, 1)
+
+    def test_uploaded_files_stay_on_whisper(self):
+        from tests.test_santa import make_wav
+        parakeet = FakeParakeet()
+        svc = self.service(parakeet)
+        job = svc.submit(make_wav(1.0), 'talk.wav', 'en', source='upload')
+        self.assertTrue(svc.wait(job, 10))
+        self.assertEqual(job.result['text'].lower(), 'whisper heard this')
+        self.assertEqual(parakeet.calls, 0)
+
+    def test_setting_is_validated(self):
+        from whisper_key.santa.settings import validate
+        self.assertEqual(validate({'english_engine': 'parakeet'})['english_engine'], 'parakeet')
+        self.assertNotEqual(validate({'english_engine': 'siri'}).get('english_engine'), 'siri')
+
+
+class ParakeetSegmentTests(unittest.TestCase):
+    def test_lead_silence_removed_and_offset_added(self):
+        from types import SimpleNamespace as S
+        from whisper_key.santa.accel_parakeet import sentences_to_segments
+        sentences = [S(text='Hello there.', start=0.30, end=1.25), S(text='  ', start=1.3, end=1.4),
+                     S(text='Bye.', start=1.5, end=9.0)]
+        segs = sentences_to_segments(sentences, lead_s=0.25, offset_s=10.0, duration_s=12.0)
+        self.assertEqual(segs, [{'start': 10.05, 'end': 11.0, 'text': ' Hello there.'},
+                                {'start': 11.25, 'end': 12.0, 'text': ' Bye.'}])
+
+    def test_unavailable_off_apple_silicon(self):
+        from whisper_key.santa import accel_parakeet
+        engine = accel_parakeet.ParakeetEngine()
+        if not accel_parakeet.is_supported_platform():
+            engine.ensure_loading()
+            self.assertEqual(engine.get_status()['state'], 'unavailable')
+            self.assertFalse(engine.ready())
+            with self.assertRaises(accel_parakeet.ParakeetError):
+                engine.transcribe(tone(1.0))
+
+
 if __name__ == '__main__':
     unittest.main()

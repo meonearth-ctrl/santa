@@ -16,7 +16,7 @@ if [ -d "$SUPPORT" ] && ask "Remove Santa's Python environment, settings, histor
   rm -rf "$SUPPORT"; echo removed
 fi
 HUB="$HOME/.cache/huggingface/hub"
-MODELS=$(ls -d "$HUB"/models--Systran--faster-whisper-* "$HUB"/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo "$HUB"/models--ggerganov--whisper.cpp "$HOME/Library/Application Support/pywhispercpp" 2>/dev/null)
+MODELS=$(ls -d "$HUB"/models--Systran--faster-whisper-* "$HUB"/models--mobiuslabsgmbh--faster-whisper-large-v3-turbo "$HUB"/models--ggerganov--whisper.cpp "$HUB"/models--mlx-community--parakeet-tdt-0.6b-v2 "$HOME/Library/Application Support/pywhispercpp" 2>/dev/null)
 if [ -n "$MODELS" ]; then
   echo "Downloaded Whisper models (shared with Whisper Local if you use it):"; du -sh $MODELS 2>/dev/null
   if ask "Delete these model downloads?"; then rm -rf $MODELS; echo removed; fi
