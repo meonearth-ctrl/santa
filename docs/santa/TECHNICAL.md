@@ -22,6 +22,9 @@ src/whisper_key/santa/
   models.py         model catalogue (multilingual only), background download/load, one model reused
   accel_cpp.py      Metal fast path (whisper.cpp large-v3-turbo q5_0), pause-based splitting,
                     byte-level UTF-8 reassembly, reject-and-fallback on damaged output
+  accel_parakeet.py optional English-only engine: NVIDIA Parakeet TDT v2 via parakeet-mlx
+  live.py           hotkey dictation: cuts long recordings at pauses and sends pieces while
+                    the user is still speaking
   service.py        transcription service: file-based jobs, two lanes (interactive max 3
                     pending; batch for watch folder/big uploads), cancel, TTL, engine routing
                     (GPU per ≤28 s piece, failing piece redone on CPU), export, optional history
@@ -37,6 +40,7 @@ src/whisper_key/santa/
   web/              index.html, app.js, style.css, recorder-worklet.js (no framework)
 src/whisper_key/main.py      +5 lines: `whisper.backend: santa` selects the bridge
 tests/test_santa.py          40 focused tests (fake model; plumbing, not accuracy)
+tests/test_santa_speed.py    faster dictation: PCM endpoint, live pieces, Parakeet routing, clipboard
 santa-app/                   launchers, installer, uninstaller, dev/eval scripts
 docs/santa/                  this document, user guide, evaluation, Phase 2 plan
 pyproject.toml               `santa`, `santa-dictation` scripts; `santa-gpu` extra (pywhispercpp)
@@ -109,6 +113,26 @@ server with `python santa-app/dev/extras_check.py [translation|speakers|phone]`.
 Not verified here: output quality of a real Ollama model (the build container
 cannot download one). Tests use a fake Ollama HTTP server for the protocol,
 splitting and guards. Check on the Mac with `ollama pull gemma3:4b`.
+
+## Added 2026-12-18: faster dictation (ideas from FluidVoice, no code taken)
+FluidVoice (GPLv3, Swift) was read for its latency techniques only. Its fast
+model family (Parakeet / Fluid Speech) has no Hindi, Arabic or Bengali, so
+Whisper stays Santa's engine; Parakeet is an English-only option.
+
+| Change | Where | Notes |
+|---|---|---|
+| One request per dictation | `desktop_bridge.SantaHttpEngine`, `server._dictate`, `service.submit_samples` | Raw 16 kHz 16-bit PCM in, finished job out (`POST /api/dictate?wait=120`). Replaces WAV → settings GET → upload → temp file → PyAV decode → 80 ms polling. Language comes from Santa's settings server-side. 202 + polling only if a job outlives the wait. |
+| Silent taps skipped | `audio_input.is_silent_clip` | Clips ≤ 4 s with peak < 0.01, RMS < 0.002 and every 20 ms frame RMS < 0.0045 never reach the server. |
+| Stage timings | `service._run` → `result.timings` | `queued / decode / transcribe / polish / total` (+ `live_pieces`), logged and printed by the dictation console; never text. |
+| GPU warm-up | `accel_cpp.MetalAccelerator._warmup` | One decode of 1 s of silence after loading, so Metal's first-use setup isn't paid by the first dictation (the CPU model already did this). |
+| Clipboard restore off the critical path | `clipboard_manager._schedule_restore` | Timer instead of `sleep(0.5)`; skipped if the user copied something new; a second paste before the restore carries the original forward. |
+| Transcribe while speaking | `live.py`, `dictation._live_transcription`, `service.add_live_piece` / `_finish_live` | Every 1 s: once ≥ 20 s of new audio wait, cut in the middle of the quietest 0.4 s stretch (8–27 s into the piece, never in the last 0.8 s; forced at 27 s). Pieces get the recorder's normal processing and go to `POST /api/dictate/piece?session=&index=`; the server recognizes them in order on a per-session thread. Stop returns only the tail, tagged with the session (`LiveTail`), and `/api/dictate?session=` joins pieces + tail on one timeline before polish/history. Auto-detect is fixed by the first piece. A failed piece is redone once; a failed send leaves the audio in the recording. Under ~20 s nothing changes. |
+| Parakeet for English (opt-in) | `accel_parakeet.py`, setting `english_engine` | Only for dictation with language = English; files, other languages and any failure use Whisper. Samples in memory (`get_logmel` + `generate`, no ffmpeg), 0.25 s lead silence, warm-up, pause-split past 60 s. No custom vocabulary. Compare on the Mac with `santa-app/dev/bench-english.command` before switching. |
+| Grammar model latency | `polish.OllamaPolisher.warm`, `/api/dictate/warm` | Key press → server loads the model with the system prompt (`num_predict 1`, at most every 2 min; retried after a failure). < 4 words → rules only. `num_predict = chars + 64`; an answer stopped by that limit is rejected. `keep_alive 30m` as before. |
+
+Not verified here: any timing on the Mac (this container has no Apple GPU,
+microphone or Ollama), and Parakeet's real output (MLX is macOS-only). All
+plumbing is covered by `tests/test_santa_speed.py` with fakes.
 
 ## Hardware findings (Apple M5, 16 GB, macOS 26.6)
 * CTranslate2 has no Metal backend → faster-whisper runs on CPU (int8).

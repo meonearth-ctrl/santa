@@ -40,6 +40,9 @@ Both use the same engine and the **same language setting**. A third way, your
   the capsule shows an amber **!**, the text is left on the clipboard (press ⌘V),
   and the Accessibility settings page opens so you can switch Santa Assistant on
   (then quit and reopen Santa Assistant).
+* Long dictations are transcribed while you talk: every ~20 seconds Santa
+  quietly finishes the part up to your last pause, so when you stop only the
+  last few seconds are left. Short dictations work exactly as before.
 
 ## 1. Starting and stopping
 
@@ -194,6 +197,10 @@ Pick the number of people if you know it, otherwise *auto*.
   3 GB download and slower; the app shows size and memory before downloading.
 * **Engine** — *Automatic* uses the Apple GPU (fast); *CPU only* is the
   fallback if you ever see odd output.
+* **English dictation** — *Whisper* (default) or *Parakeet*, a faster
+  English-only engine on the Apple GPU. It is only used when the language is
+  English; everything else stays on Whisper. It doesn't use *Words Santa should
+  know*. Try `santa-app/dev/bench-english.command` first to compare the two.
 * **Hinglish strategy** — leave on *Hindi-biased, mixed-script prompt*
   (it measured best); the others are there for experiments.
 * **Clean-up & grammar** — *Grammar* / *Clean* / *Off*, the Ollama model name,
