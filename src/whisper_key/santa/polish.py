@@ -9,6 +9,9 @@
 # The model's answer is only used when it passes guards (same script(s),
 # similar length, not a chat-style reply); otherwise the clean text is kept and
 # the outcome says why. The caller always keeps the raw Whisper text as well.
+# Speed: the model is loaded the moment a dictation starts (warm()) and kept
+# loaded for 30 minutes, a few words skip the model entirely, and the answer
+# length is capped so a runaway reply can't stall the paste.
 
 import json
 import logging
@@ -35,6 +38,12 @@ OLLAMA_URL = os.environ.get('SANTA_OLLAMA_URL', 'http://127.0.0.1:11434').rstrip
 REQUEST_TIMEOUT_SECONDS = 90
 MAX_CHUNK_CHARS = 1500
 STATUS_CACHE_SECONDS = 10
+KEEP_ALIVE = '30m'                   # stay loaded between dictations
+# Fewer words than this get the instant rules only: "yes", "see you at 5" etc.
+# gain nothing from a grammar model but would wait for it.
+GRAMMAR_MIN_WORDS = 4
+WARM_EVERY_SECONDS = 120             # don't re-send the warm-up on every key press
+WARM_TIMEOUT_SECONDS = 120           # loading a model from disk can be slow
 
 
 # =============================================================================
@@ -229,6 +238,8 @@ class OllamaPolisher:
         self.timeout = timeout
         self._status_lock = threading.Lock()
         self._status_cache = (0.0, None)
+        self._warm_lock = threading.Lock()
+        self._last_warm = {}            # model -> time the last warm-up was sent
 
     # ── Status for the settings screen ───────────────────────────────────
     def status(self, model: str) -> dict:
@@ -251,6 +262,34 @@ class OllamaPolisher:
             return [m.get('name', '') for m in data.get('models', [])]
         except (urllib.error.URLError, OSError, ValueError):
             return None
+
+    # ── Warm-up: load the model while the user is still speaking ─────────
+    def warm(self, model: str) -> bool:
+        """Load `model` into memory in the background (and let Ollama process
+        the fixed instructions), so the first edit after a pause doesn't pay
+        for it. Returns False when a warm-up was sent recently."""
+        with self._warm_lock:
+            if time.time() - self._last_warm.get(model, 0.0) < WARM_EVERY_SECONDS:
+                return False
+            self._last_warm[model] = time.time()
+        threading.Thread(target=self._warm, args=(model,), daemon=True, name='santa-polish-warm').start()
+        return True
+
+    def _warm(self, model: str) -> None:
+        payload = {'model': model, 'stream': False, 'keep_alive': KEEP_ALIVE,
+                   'options': {'temperature': 0, 'num_ctx': 4096, 'num_predict': 1},
+                   'messages': [{'role': 'system', 'content': _SYSTEM_PROMPT},
+                                {'role': 'user', 'content': '<transcript>\nOK\n</transcript>'}]}
+        req = urllib.request.Request(self.url + '/api/chat', method='POST',
+                                     data=json.dumps(payload).encode('utf-8'),
+                                     headers={'Content-Type': 'application/json'})
+        try:
+            with urllib.request.urlopen(req, timeout=WARM_TIMEOUT_SECONDS) as resp:
+                resp.read()
+        except (urllib.error.URLError, OSError, ValueError) as exc:
+            with self._warm_lock:
+                self._last_warm.pop(model, None)   # try again next time
+            logger.debug('grammar model warm-up failed: %s', type(exc).__name__)
 
     # ── Editing ───────────────────────────────────────────────────────────
     def polish(self, text: str, model: str, language_name: str = '', vocabulary: str = '',
@@ -278,8 +317,10 @@ class OllamaPolisher:
         payload = {
             'model': model,
             'stream': False,
-            'keep_alive': '30m',             # stay loaded between dictations
-            'options': {'temperature': 0, 'num_ctx': 4096},
+            'keep_alive': KEEP_ALIVE,
+            # A correct edit is about as long as its input; more than one token
+            # per character means the model is rambling, so stop it there.
+            'options': {'temperature': 0, 'num_ctx': 4096, 'num_predict': len(text) + 64},
             'messages': [{'role': 'system', 'content': _SYSTEM_PROMPT},
                          {'role': 'user', 'content': '\n'.join(lines)}],
         }
@@ -298,7 +339,13 @@ class OllamaPolisher:
             raise PolishUnavailable('Ollama is not running (install it from ollama.com and open it)') from exc
         except ValueError as exc:
             raise PolishUnavailable('Ollama sent an unreadable answer') from exc
+        if data.get('done_reason') == 'length':
+            raise PolishRejected('the answer was cut off at the length limit')
         return ((data.get('message') or {}).get('content') or '').strip()
+
+
+def count_words(text: str) -> int:
+    return len(text.split())
 
 
 def _model_in(model: str, installed: list) -> bool:
@@ -332,7 +379,7 @@ def polish_text(text: str, level: str, language: Optional[str], language_name: s
     if level not in ('clean', 'grammar') or not text:
         return PolishOutcome(text, 'off', level)
     cleaned = clean_text(text, language)
-    if level == 'clean' or polisher is None:
+    if level == 'clean' or polisher is None or count_words(cleaned) < GRAMMAR_MIN_WORDS:
         return PolishOutcome(cleaned, 'clean', level, engine='Santa rules (instant)',
                              seconds=time.time() - started)
     try:

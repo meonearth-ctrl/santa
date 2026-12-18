@@ -146,6 +146,16 @@ class TranscriptionService:
             self.accel.ensure_loading()
         if self.parakeet is not None and s['english_engine'] == 'parakeet':
             self.parakeet.ensure_loading()
+        self.warm_polish()
+
+    def warm_polish(self) -> bool:
+        """Load the grammar model now (a dictation is starting), so the edit
+        after it doesn't wait for Ollama to load. No-op unless level is grammar."""
+        s = self.settings.get()
+        warm = getattr(self.polisher, 'warm', None)
+        if s['polish'] != 'grammar' or warm is None:
+            return False
+        return warm(s['polish_model'])
 
     def _accel_wanted(self, s: dict) -> bool:
         return (self.accel is not None and s['engine'] == 'auto'

@@ -18,6 +18,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -97,6 +98,17 @@ def send_live_piece(session_id: str, index: int, samples: np.ndarray) -> None:
     _request('POST', f'/api/dictate/piece?session={session_id}&index={index}',
              body=samples_to_pcm16(samples), headers={'Content-Type': 'application/octet-stream'},
              timeout=10)
+
+
+def warm_up() -> None:
+    """A dictation just started: let the server load the grammar model while
+    the user speaks. Fire-and-forget; never delays the recording."""
+    def send():
+        try:
+            _request('POST', '/api/dictate/warm', body=b'', timeout=3)
+        except Exception:
+            pass
+    threading.Thread(target=send, daemon=True, name='santa-warm').start()
 
 
 def cancel_live_session(session_id: str) -> None:

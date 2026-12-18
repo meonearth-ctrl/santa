@@ -115,6 +115,7 @@ class FakeOllama:
     def __init__(self, models=('gemma3:4b',), reply=None):
         self.models, self.requests = list(models), []
         self.reply = reply or (lambda transcript: transcript[:1].upper() + transcript[1:] + '.')
+        self.done_reason = 'stop'
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -139,7 +140,8 @@ class FakeOllama:
                     return self._send(404, {'error': f"model '{body['model']}' not found"})
                 user = body['messages'][-1]['content']
                 transcript = user.split('<transcript>\n', 1)[1].rsplit('\n</transcript>', 1)[0]
-                self._send(200, {'message': {'role': 'assistant', 'content': owner.reply(transcript)}})
+                self._send(200, {'message': {'role': 'assistant', 'content': owner.reply(transcript)},
+                                 'done_reason': owner.done_reason})
 
         self.httpd = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f'http://127.0.0.1:{self.httpd.server_address[1]}'
@@ -197,12 +199,50 @@ class OllamaPolisherTests(unittest.TestCase):
 
     def test_polish_text_falls_back_to_clean_with_a_note(self):
         self.ollama.reply = lambda transcript: "Sure! Here's your text."
-        outcome = polish.polish_text('um, hello there', 'grammar', 'en', polisher=self.polisher)
-        self.assertEqual((outcome.text, outcome.level, outcome.requested), ('Hello there', 'clean', 'grammar'))
+        outcome = polish.polish_text('um, hello there my friend', 'grammar', 'en', polisher=self.polisher)
+        self.assertEqual((outcome.text, outcome.level, outcome.requested),
+                         ('Hello there my friend', 'clean', 'grammar'))
         self.assertIn('not used', outcome.note)
         self.ollama.reply = lambda transcript: transcript + '.'
-        good = polish.polish_text('um, hello there', 'grammar', 'en', polisher=polish.OllamaPolisher(self.ollama.url))
-        self.assertEqual((good.text, good.level), ('Hello there.', 'grammar'))
+        good = polish.polish_text('um, hello there my friend', 'grammar', 'en',
+                                  polisher=polish.OllamaPolisher(self.ollama.url))
+        self.assertEqual((good.text, good.level), ('Hello there my friend.', 'grammar'))
+
+    def test_answer_length_is_capped_and_cut_answers_rejected(self):
+        self.polisher.polish('so we meet at three', 'gemma3:4b')
+        self.assertEqual(self.ollama.requests[-1]['options']['num_predict'], len('so we meet at three') + 64)
+        self.assertEqual(self.ollama.requests[-1]['keep_alive'], polish.KEEP_ALIVE)
+        self.ollama.done_reason = 'length'
+        with self.assertRaisesRegex(polish.PolishRejected, 'cut off'):
+            self.polisher.polish('so we meet at three', 'gemma3:4b')
+
+    def test_a_few_words_skip_the_model(self):
+        for short in ('yes', 'um, see you', 'हाँ ठीक है'):
+            outcome = polish.polish_text(short, 'grammar', 'en', polisher=self.polisher)
+            self.assertEqual(outcome.level, 'clean')
+            self.assertEqual(outcome.note, '')
+        self.assertEqual(self.ollama.requests, [])
+        long_enough = polish.polish_text('see you at five then', 'grammar', 'en', polisher=self.polisher)
+        self.assertEqual(long_enough.level, 'grammar')
+
+    def test_warm_up_loads_the_model_once_in_a_while(self):
+        self.assertTrue(self.polisher.warm('gemma3:4b'))
+        self.assertFalse(self.polisher.warm('gemma3:4b'))           # throttled
+        deadline = time.time() + 5
+        while not self.ollama.requests and time.time() < deadline:
+            time.sleep(0.02)
+        req = self.ollama.requests[0]
+        self.assertEqual((req['model'], req['keep_alive'], req['options']['num_predict']),
+                         ('gemma3:4b', polish.KEEP_ALIVE, 1))
+        self.assertIn('Never translate', req['messages'][0]['content'])   # same instructions as edits
+
+    def test_failed_warm_up_is_retried_next_time(self):
+        stopped = polish.OllamaPolisher('http://127.0.0.1:9', timeout=2)
+        self.assertTrue(stopped.warm('gemma3:4b'))
+        deadline = time.time() + 5
+        while stopped._last_warm and time.time() < deadline:
+            time.sleep(0.02)
+        self.assertTrue(stopped.warm('gemma3:4b'))
 
     def test_off_returns_text_untouched(self):
         outcome = polish.polish_text('um  hello', 'off', 'en', polisher=self.polisher)
@@ -237,25 +277,25 @@ class ServicePolishTests(unittest.TestCase):
 
     def test_auto_detect_tells_the_model_the_detected_language(self):
         polisher = FakePolisher()
-        svc = make_service(self.tmp.name, FakeTranscriber(text='bonjour à tous', detected='fr'), polisher)
+        svc = make_service(self.tmp.name, FakeTranscriber(text='bonjour à tous les amis', detected='fr'), polisher)
         self.run_job(svc, mode='auto')
         self.assertEqual(polisher.calls[0]['language_name'], 'French')
 
     def test_unavailable_model_falls_back_with_a_note(self):
-        svc = make_service(self.tmp.name, FakeTranscriber(text='um, hello there'),
+        svc = make_service(self.tmp.name, FakeTranscriber(text='um, hello there my friend'),
                            FakePolisher(error=polish.PolishUnavailable('Ollama is not running')))
         r = self.run_job(svc)
-        self.assertEqual(r['text'], 'Hello there')
+        self.assertEqual(r['text'], 'Hello there my friend')
         self.assertEqual(r['polish']['level'], 'clean')
         self.assertIn('Ollama is not running', r['polish']['note'])
 
     def test_files_only_when_asked_and_watch_folder_never(self):
         polisher = FakePolisher(answer='Edited.')
-        svc = make_service(self.tmp.name, FakeTranscriber(text='an interview answer'), polisher)
-        self.assertEqual(self.run_job(svc, source='upload')['text'], 'An interview answer')
+        svc = make_service(self.tmp.name, FakeTranscriber(text='a long interview answer'), polisher)
+        self.assertEqual(self.run_job(svc, source='upload')['text'], 'A long interview answer')
         svc.settings.update({'polish_files': True})
         self.assertEqual(self.run_job(svc, source='upload')['text'], 'Edited.')
-        self.assertEqual(self.run_job(svc, source='watch')['text'], 'An interview answer')
+        self.assertEqual(self.run_job(svc, source='watch')['text'], 'A long interview answer')
         self.assertEqual(len(polisher.calls), 1)
 
     def test_level_off_and_clean(self):
@@ -275,6 +315,17 @@ class ServicePolishTests(unittest.TestCase):
         self.assertEqual(r['text'], 'main aaj office ja raha hoon.')
         self.assertEqual(r['native_text'], 'मैं आज office जा रहा हूँ।')
         self.assertTrue(polisher.calls[0]['language_name'].startswith('Hinglish'))
+
+    def test_warm_up_only_at_grammar_level(self):
+        polisher = FakePolisher()
+        polisher.warmed = []
+        polisher.warm = lambda model: polisher.warmed.append(model) or True
+        svc = make_service(self.tmp.name, FakeTranscriber(), polisher)
+        self.assertTrue(svc.warm_polish())
+        self.assertEqual(polisher.warmed, ['gemma3:4b'])
+        svc.settings.update({'polish': 'clean'})
+        self.assertFalse(svc.warm_polish())
+        self.assertEqual(polisher.warmed, ['gemma3:4b'])
 
     def test_status_reports_grammar_model(self):
         svc = make_service(self.tmp.name, FakeTranscriber())

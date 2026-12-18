@@ -172,6 +172,7 @@ def _live_transcription() -> None:
     def start(self):
         started = original_start(self)
         if started:
+            desktop_bridge.warm_up()
             try:
                 self._santa_live = LiveDictation(self, desktop_bridge.send_live_piece)
                 self._santa_live.start()

@@ -254,6 +254,10 @@ class SantaHandler(BaseHTTPRequestHandler):
             return self._dictate(parse_qs(url.query))
         if path == '/api/dictate/piece':
             return self._dictate_piece(parse_qs(url.query))
+        if path == '/api/dictate/warm':
+            if self._mac_only():
+                return
+            return self._json(202, {'warming': svc.warm_polish()})
         if path == '/api/dictate/cancel':
             if self._mac_only():
                 return
